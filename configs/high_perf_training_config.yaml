@@ -1,0 +1,239 @@
+# High-Performance TPU Training & Rollout Configuration
+# Target model: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B (Qwen3_5ForConditionalGeneration)
+# Stack: JAX + MaxText (qwen3_5 + Tokamax GDN) + Tunix (GSPO) + vLLM-TPU (tpu-inference)
+
+model:
+  hf_checkpoint: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+  architecture: "qwen3_5"
+  # Strip the unused 452.7M ViT encoder during text-only SWE/Systems-ML/gcloud post-training.
+  # Saves 7.2 GiB FP32 AdamW HBM, 5% FSDP traffic, and ~7.2 GB per checkpoint.
+  # Re-attach frozen original vision weights at export only if multimodal inference is needed.
+  strip_vision_tower: true
+  text_params_exact: 8953803264
+  num_hidden_layers: 32
+  num_gdn_layers: 24
+  num_full_attn_layers: 8
+  hidden_size: 4096
+  intermediate_size: 12288
+  vocab_size: 248320
+  tie_word_embeddings: false
+  attn_q_heads: 16
+  attn_kv_heads: 4
+  attn_head_dim: 256
+  attn_output_gate: true
+  partial_rotary_factor: 0.25
+  gdn_k_heads: 16
+  gdn_v_heads: 32
+  gdn_head_dim: 128
+  gdn_conv_kernel: 4
+
+kernels_and_numerics:
+  # 24/32 layers are Gated DeltaNet: Tokamax Mosaic TPU Pallas kernel is mandatory
+  use_tokamax_gdn: true
+  gdn_two_pass_bf16: true
+  gdn_segment_id_state_reset: true
+  gdn_share_key_head_gram: true
+  # Full attention (8/32 layers): Pallas Splash Attention with inter-document block skipping
+  attention: "splash"
+  splash_skip_masked_blocks: true
+  # Large-vocab V=248,320 masked agentic trajectories: Active-Token Compacted Cut Cross-Entropy
+  loss_impl: "active_compacted_cce"
+  cce_token_chunk_size: 1024
+  cce_vocab_chunk_size: 16384
+  # Static XLA active-token capacity bucket (aligned to 256 for TPU v6e 256x256 MXU)
+  cce_active_cap_ratio: 0.375
+  # TPU v6e/v5e have native INT8 MXUs (2x BF16 peak), NOT native FP8 MXUs.
+  # Gate full W8A8 behind the 300-step canary parity check; keep GDN recurrence, SDPA,
+  # RMSNorm, embeddings, and lm_head strictly in BF16/FP32.
+  quantization:
+    sft_canary_safe_mode: "aqt_int8_fwd_bf16_bwd"
+    sft_production_after_canary: "aqt_int8_fwdbwd"
+    gspo_policy_mode: "aqt_int8_fwd_bf16_bwd"
+    excluded_modules:
+      - "embed_tokens"
+      - "lm_head"
+      - "gdn_recurrence_state"
+      - "gdn_wy_inverse"
+      - "full_attn_softmax"
+      - "rmsnorm"
+
+optimizer:
+  # Replaces naive BF16 AdamW (which stalls at LR=5e-6 due to BF16 ULP 1.56e-4 >> LR)
+  # and eliminates FP32 master weights (4 B/param = 35.8 GiB saved across slice).
+  type: "bf16_kahan_adamw"
+  # Use 8-bit blockwise moments (8 B/param total) on v5e-8 and 128k v6e-8;
+  # use BF16 m + FP32 v (12 B/param total) when HBM headroom permits.
+  moment_precision_v6e_default: "bf16_m_fp32_v"
+  moment_precision_hbm_tight: "int8_blockwise_mv"
+  sft_peak_lr: 7.0e-6
+  gspo_peak_lr: 1.0e-6
+  warmup_fraction: 0.05
+  schedule: "cosine"
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+
+data_pipeline:
+  # Cross-bucket hole-filling BFD packer with dual capacity constraints (total_tokens + active_tokens)
+  packing: "cross_bucket_bfd_active_capped"
+  length_buckets: [16384, 32768, 65536, 131072]
+  global_tokens_per_step: 1048576  # 1M tokens/step constant across all length buckets
+  # Emit exact document segment_ids to both Splash Attention AND Tokamax GDN conv1d/state reset
+  emit_segment_ids: true
+  # Run epochs on 16k/32k buckets first, then 64k/128k buckets in final 15% of steps
+  bucket_curriculum: "short_to_long"
+
+# ---------------------------------------------------------------------------
+# Hardware-Specific Execution Profiles
+# ---------------------------------------------------------------------------
+profiles:
+  v6e_8_sft:
+    topology: "2x4"
+    usable_hbm_gib_per_chip: 31.25
+    scan_layers: true
+    gdn_chunk_size: 256  # Matches TPU v6e 256x256 MXU (fallback: 128 if VMEM tight)
+    buckets:
+      16384:
+        ici_fsdp_parallelism: 8
+        ici_context_parallelism: 1
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 8
+        remat_policy: "selective"  # ~22.6 GiB/chip HBM
+      32768:
+        ici_fsdp_parallelism: 4
+        ici_context_parallelism: 2  # FSDP shards params across all 8 chips (fsdp, context)
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 8
+        remat_policy: "selective"  # ~23.5 GiB/chip HBM
+      131072:
+        ici_fsdp_parallelism: 1
+        ici_context_parallelism: 8  # Sequence-mode CP for GDN + Ring Splash Attn; weights sharded across 8 chips
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 8
+        remat_policy: "full"       # ~20.8 GiB/chip HBM (with 8-bit Kahan moments)
+
+  v5e_8_sft:
+    topology: "2x4"
+    usable_hbm_gib_per_chip: 15.5
+    scan_layers: true
+    gdn_chunk_size: 128  # Matches TPU v5e 128x128 MXU
+    moment_precision: "int8_blockwise_mv"
+    buckets:
+      16384:
+        ici_fsdp_parallelism: 4
+        ici_context_parallelism: 2
+        ici_tensor_parallelism: 1
+        remat_policy: "full"
+      32768:
+        ici_fsdp_parallelism: 2
+        ici_context_parallelism: 4
+        ici_tensor_parallelism: 1
+        remat_policy: "full"       # ~13.9 GiB/chip HBM (fits 15.5 GiB cleanly)
+      65536:
+        ici_fsdp_parallelism: 1
+        ici_context_parallelism: 8
+        ici_tensor_parallelism: 1
+        remat_policy: "full"
+
+  v4_8_sft:
+    topology: "2x2x1"
+    chips: 4
+    usable_hbm_gib_per_chip: 30.5
+    scan_layers: true
+    gdn_chunk_size: 128  # TPU v4 has 128x128 MXU and 16 MiB VMEM/TensorCore (keep C<=128)
+    quantization: "bf16" # TPU v4 INT8 TOPS == BF16 TFLOPS (275); no INT8 MXU speedup
+    ici_fsdp_parallelism: 2
+    ici_context_parallelism: 2
+    ici_tensor_parallelism: 1
+    remat_policy: "full"
+
+  v6e_32_scaleup_sft:
+    topology: "4x8"
+    chips: 32
+    # Keep per-layer FSDP AllGather/ReduceScatter inside each single-host 2x4 slice!
+    # Inter-host communication becomes a single DP AllReduce once per optimizer step.
+    ici_data_parallelism: 4
+    ici_fsdp_parallelism: 4
+    ici_context_parallelism: 2
+    ici_tensor_parallelism: 1
+    gdn_chunk_size: 256
+    remat_policy: "selective"
+    global_tokens_per_step: 2097152  # 2M tokens/step
+
+# ---------------------------------------------------------------------------
+# Stage B: High-Throughput GSPO RL Configuration
+# ---------------------------------------------------------------------------
+gspo:
+  tasks_per_step: 32
+  group_size_v6e_8: 8
+  group_size_v6e_32: 16
+  # Reference-free GSPO: eliminates 17.9 GiB frozen ref model + 25% extra forward pass
+  kl_coef: 0.0
+  # DAPO asymmetric clipping preserves exploration entropy without KL penalty
+  clip_low: 0.20
+  clip_high: 0.28
+  # Prefix-DAG GSPO: compute shared prompt + turn-k OverlayFS fork prefix ONCE per group
+  use_prefix_dag_trainer: true
+  fork_after_exploration_turn_k: 4
+  fork_branch_factor: 4
+  # Active-Frontier + Cooldown curriculum warm-started from Week-3 RFT pass/fail outcomes
+  curriculum:
+    mode: "active_frontier_cooldown"
+    warm_start_from_rft_logs: true
+    cooldown_reprobe_prob: 0.05
+    cooldown_probe_group_size: 2
+    dynamic_fill_to_full_batch: true  # Always deliver 32 non-zero-variance groups to trainer
+
+  rollout_engine:
+    backend: "vllm_tpu_tpu_inference"
+    # On v6e-8 (31.25 GiB/chip), INT8 text-only 9B weights are 8.95 GB -> fits on 1 chip!
+    # DP=8, TP=1 eliminates all 64 ICI AllReduces per decode token and doubles HBM weight BW.
+    v6e_8_layout:
+      dp_replicas: 8
+      tensor_parallel_size: 1
+      weight_quantization: "int8"
+      kv_cache_dtype: "fp8"
+      max_num_seqs_per_replica: 16
+      enable_hybrid_prefix_caching: true
+    v5e_8_layout:
+      dp_replicas: 4
+      tensor_parallel_size: 2
+      weight_quantization: "int8"
+      kv_cache_dtype: "fp8"
+      max_num_seqs_per_replica: 12
+      enable_hybrid_prefix_caching: true
+    v6e_32_disaggregated_async:
+      # 3 hosts (24 chips) dedicated DP=24/TP=1 rollouts + 1 host (8 chips) dedicated FSDP=8 trainer
+      rollout_chips: 24
+      trainer_chips: 8
+      max_policy_staleness_steps: 1
+      weight_sync_transport: "ici_async_dma"
+    # Overlap CPU sandbox test execution on 240/360 host vCPUs behind TPU inference/training
+    async_sandbox_oversampling: 1.25
+    sandbox_hard_kill_seconds: 90
+    # Guard INT8 rollout vs BF16 actor log-prob mismatch via logged rollout log-probs
+    use_rollout_logged_logprobs_for_pi_old: true
+
+xla_flags:
+  # Enable async collective fusion and aggressive matmul-collective overlap on Cloud TPU
+  LIBTPU_INIT_ARGS: >-
+    --xla_tpu_enable_async_collective_fusion=true
+    --xla_tpu_enable_async_collective_fusion_fuse_all_gather=true
+    --xla_tpu_enable_async_collective_fusion_fuse_all_reduce=true
+    --xla_tpu_overlap_compute_collective_tc=true
+    --xla_enable_async_all_gather=true
+    --xla_enable_async_reduce_scatter=true
+    --xla_tpu_enable_data_parallel_all_reduce_opt=true
+    --xla_tpu_megacore_fusion_allow_ags=false
+  # Persist compiled XLA graphs across restarts (avoids 3-5 min recompilation per bucket)
+  JAX_COMPILATION_CACHE_DIR: "gs://<bucket>/xla_cache/qwen3_5_9b"
+  JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: 5
+
+profiling_and_verification:
+  # Day-1 TRC verification command (capture XProf trace in a separate un-timed pass)
+  day1_tpu_benchmark_cmd: >-
+    python -m perf.benchmark_suite --scale tpu --trials 7
+    --out gs://<bucket>/perf/tpu_verification.json
+    --xprof-dir gs://<bucket>/xprof/day1_trace

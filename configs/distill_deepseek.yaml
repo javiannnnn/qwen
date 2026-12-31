@@ -1,0 +1,36 @@
+run_id: "deepseek-v4.1-flash-1214-swe-8k"
+model: "deepseek-flash"
+base_url: "https://api.deepseek.com/v1"
+api_key_env: "DEEPSEEK_API_KEY"
+mode: "gold_patch_reconstruct"
+tasks_path: "data/distill_tasks_8k.jsonl"
+thinking_enabled: true
+temperature: 0.6
+max_tokens: 16384
+timeout_seconds: 180.0
+concurrency: 12
+max_retries: 5
+
+storage:
+  backend: "gcs"
+  uri: "gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe"
+  gcp_project: "project-a8f3e4a3-d406-4ffd-a01"
+  shard_max_rows: 25
+  shard_max_bytes: 67108864
+
+# 500 RMB hard stop out of your 600 RMB balance (leaves 100 RMB safety buffer for in-flight calls).
+budget:
+  max_budget_rmb: 500.0
+  max_cost_per_task_rmb: 0.50
+  rmb_per_m_cache_hit: 0.02
+  rmb_per_m_cache_miss: 1.00
+  rmb_per_m_output: 4.00
+
+# DeepSeek peak hours (2x billing): Mon-Fri 09:00-12:00 and 14:00-18:00 Beijing Time (UTC+8).
+# 5-minute safety buffer stops new calls at 08:55 and 13:55 CST.
+schedule:
+  enforce_off_peak: true
+  buffer_minutes: 5
+  on_peak: "stop"
+  cn_holidays_iso:
+    - "2027-01-01"

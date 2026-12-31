@@ -1,0 +1,96 @@
+model_id: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+
+storage:
+  backend: "gcs"
+  uri: "gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe"
+  gcp_project: "project-a8f3e4a3-d406-4ffd-a01"
+  shard_max_rows: 1000
+  shard_max_bytes: 134217728
+
+sources:
+  - name: "swe_smith_tool"
+    repo_or_path: "SWE-bench/SWE-smith-trajectories"
+    split: "tool"
+    adapter: "swe_smith"
+    domain: "swe"
+    only_resolved: true
+    max_samples: 50
+
+  - name: "openhands_sft"
+    repo_or_path: "SWE-Gym/OpenHands-SFT-Trajectories"
+    split: "train.success.oss"
+    adapter: "openhands_sft"
+    domain: "swe"
+    only_resolved: true
+    max_samples: 50
+
+  - name: "nebius_swe_agent"
+    repo_or_path: "nebius/SWE-agent-trajectories"
+    split: "train"
+    adapter: "nebius_swe_agent"
+    domain: "swe"
+    only_resolved: true
+    max_samples: 50
+
+  # Uncomment once DeepSeek-V4.1-Flash-1214 distillation shards are streamed into GCS:
+  # - name: "deepseek_v4_1_flash_swe"
+  #   repo_or_path: "gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe/distill/deepseek-v4.1-flash-1214-swe-v1/raw"
+  #   split: "train"
+  #   adapter: "deepseek_v4_1_flash"
+  #   domain: "swe"
+  #   only_resolved: false
+
+decontamination:
+  - name: "swebench_verified"
+    repo_or_path: "SWE-bench/SWE-bench_Verified"
+    split: "test"
+    id_column: "instance_id"
+    text_column: "problem_statement"
+
+cleaning:
+  min_messages: 2
+  min_chars: 100
+  min_assistant_chars: 20
+  repetition_ngram_size: 8
+  repetition_max_ratio: 0.45
+  minhash_threshold: 0.85
+  minhash_num_perm: 128
+  minhash_shingle_size: 5
+  decontam_ngram_size: 13
+  max_repeated_tool_calls: 4
+  require_tool_call_pairing: true
+
+verification:
+  enabled: true
+  provider: "gemini_decision"
+  model: "gemini-decision-1"
+  base_url: "https://generativelanguage.googleapis.com/v1beta/decisions"
+  auth_mode: "adc"
+  gcp_project: "project-a8f3e4a3-d406-4ffd-a01"
+  api_key_env: "GEMINI_API_KEY"
+  accept_threshold: 0.85
+  reject_threshold: 0.25
+  min_quality_score: 3.5
+  batch_size: 16
+  timeout_seconds: 30.0
+  escalation_action: "judge"
+  escalation_judge:
+    model: "deepseek-chat"
+    base_url: "https://api.deepseek.com/v1"
+    api_key_env: "DEEPSEEK_API_KEY"
+    timeout_seconds: 60.0
+    max_tokens: 512
+
+tokenization:
+  model_id: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+  max_length: 131072
+  active_cap_ratio: 0.375
+  active_cap_align: 256
+
+packing:
+  length_buckets: [16384, 32768, 65536, 131072]
+  active_cap_ratio: 0.375
+  active_cap_align: 256
+  curriculum: "short_to_long"
+  val_fraction: 0.1
+  seed: 42
