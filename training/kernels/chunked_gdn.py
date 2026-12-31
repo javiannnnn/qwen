@@ -27,7 +27,9 @@ def _block_invert_unit_lower_triangular(strict_lower: jax.Array) -> jax.Array:
             b_blk = l_reshaped[..., diag_idx, 1, :, diag_idx, 0, :]
 
             # Off-diagonal block of (I + L)^{-1}: -D^{-1} B A^{-1}
-            off = -jnp.einsum("...ij,...jk,...kl->...il", d_inv, b_blk, a_inv)
+            off = -jnp.einsum(
+                "...ij,...jk,...kl->...il", d_inv, b_blk, a_inv, precision=lax.Precision.HIGHEST
+            )
             inv_reshaped = inv_reshaped.at[..., diag_idx, 1, :, diag_idx, 0, :].set(off)
             inv = inv_reshaped.reshape(strict_lower.shape)
         step *= 2
@@ -92,13 +94,16 @@ def naive_gdn_scan(
         s_decayed = s_prev * (same_doc[:, None, None, None] * g_t[:, :, None, None])
 
         # Delta rule: S_t = g_t S_{t-1} + beta_t k_t (v_t - (g_t S_{t-1})^T k_t)^T
-        pred_v = jnp.einsum("bhkd,bhk->bhd", s_decayed, k_t)
+        pred_v = jnp.einsum("bhkd,bhk->bhd", s_decayed, k_t, precision=lax.Precision.HIGHEST)
         delta_v = b_t[:, :, None] * (v_t - pred_v)
         valid_tok = (seg_t > 0)[:, None, None, None]
-        s_active = s_decayed + jnp.einsum("bhk,bhd->bhkd", k_t, delta_v)
+        s_active = s_decayed + jnp.einsum("bhk,bhd->bhkd", k_t, delta_v, precision=lax.Precision.HIGHEST)
         s_new = jnp.where(valid_tok, s_active, s_prev)
 
-        o_t = jnp.einsum("bhk,bhkd->bhd", q_t, s_new) * (seg_t > 0).astype(jnp.float32)[:, None, None]
+        o_t = (
+            jnp.einsum("bhk,bhkd->bhd", q_t, s_new, precision=lax.Precision.HIGHEST)
+            * (seg_t > 0).astype(jnp.float32)[:, None, None]
+        )
         next_seg = jnp.where(seg_t > 0, seg_t, prev_seg)
         return (s_new, next_seg), o_t
 
@@ -161,8 +166,8 @@ def chunkwise_wy_gdn(
     seg_c = seg.reshape(bsz, n_chunks, c)
 
     # GQA-shared Gram matrices computed once over H_k heads, then broadcast to H_v.
-    kk_hk = jnp.einsum("bnihd,bnjhd->bnhij", k_c, k_c)
-    qk_hk = jnp.einsum("bnihd,bnjhd->bnhij", q_c, k_c)
+    kk_hk = jnp.einsum("bnihd,bnjhd->bnhij", k_c, k_c, precision=lax.Precision.HIGHEST)
+    qk_hk = jnp.einsum("bnihd,bnjhd->bnhij", q_c, k_c, precision=lax.Precision.HIGHEST)
     kk_hv = jnp.repeat(kk_hk, repeats, axis=2)
     qk_hv = jnp.repeat(qk_hk, repeats, axis=2)
 
@@ -208,14 +213,16 @@ def chunkwise_wy_gdn(
         gamma_prev = dec_start_i * inherits_prev[:, None, :]
 
         # u_i = wy_inv @ (b_i * (v_i - gamma_prev * (S_prev^T k_i)))
-        s_prev_k = jnp.einsum("bhkd,bhck->bhcd", s_prev, k_i)
+        s_prev_k = jnp.einsum("bhkd,bhck->bhcd", s_prev, k_i, precision=lax.Precision.HIGHEST)
         rhs = b_i[..., None] * (v_i - gamma_prev[..., None] * s_prev_k)
         rhs = rhs * valid_i[:, None, :, None].astype(jnp.float32)
-        u_i = jnp.einsum("bhij,bhjd->bhid", wy_i, rhs)
+        u_i = jnp.einsum("bhij,bhjd->bhid", wy_i, rhs, precision=lax.Precision.HIGHEST)
 
         # Output = gamma_prev * (q_i @ S_prev) + (decay_mat * qk_i) @ u_i
-        o_inter = gamma_prev[..., None] * jnp.einsum("bhck,bhkd->bhcd", q_i, s_prev)
-        o_intra = jnp.einsum("bhij,bhjd->bhid", dec_mat_i * qk_i, u_i)
+        o_inter = gamma_prev[..., None] * jnp.einsum(
+            "bhck,bhkd->bhcd", q_i, s_prev, precision=lax.Precision.HIGHEST
+        )
+        o_intra = jnp.einsum("bhij,bhjd->bhid", dec_mat_i * qk_i, u_i, precision=lax.Precision.HIGHEST)
         o_chunk = (o_inter + o_intra) * valid_i[:, None, :, None].astype(jnp.float32)
 
         # Last valid segment in this chunk (fallback to prev_seg if all padding)
@@ -246,7 +253,7 @@ def chunkwise_wy_gdn(
             jnp.exp(jnp.clip(last_cum_log_g.squeeze(-1), -40.0, 40.0)) * keep_prev[:, None],
             jnp.ones((bsz, h_v), dtype=jnp.float32),
         )
-        s_update = jnp.einsum("bhc,bhck,bhcd->bhkd", dec_to_end, k_i, u_i)
+        s_update = jnp.einsum("bhc,bhck,bhcd->bhkd", dec_to_end, k_i, u_i, precision=lax.Precision.HIGHEST)
         s_next = s_prev * carry_decay[:, :, None, None] + s_update
 
         return (s_next, last_seg), o_chunk.transpose(0, 2, 1, 3)
