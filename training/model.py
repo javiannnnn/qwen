@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 
 from training.config import LoRAConfig, ModelConfig
-from training.kernels.chunked_gdn import chunkwise_wy_gdn
 from training.kernels.lora import LoRAPair, apply_lora_linear, init_lora_pair
+from training.kernels.tokamax_gdn import tokamax_or_chunkwise_gdn
 
 
 def rms_norm(x: jax.Array, weight: jax.Array, eps: float = 1e-6) -> jax.Array:
@@ -283,7 +283,7 @@ def _gdn_block(
     beta = jax.nn.sigmoid(jnp.matmul(h, gdn_params["beta_proj"], preferred_element_type=jnp.float32))
     decay = jax.nn.sigmoid(jnp.matmul(h, gdn_params["decay_proj"], preferred_element_type=jnp.float32) + 2.0)
 
-    gdn_out, _ = chunkwise_wy_gdn(
+    gdn_out, _ = tokamax_or_chunkwise_gdn(
         q,
         k,
         v,
@@ -291,6 +291,7 @@ def _gdn_block(
         decay=decay,
         segment_ids=segment_ids,
         chunk_size=cfg.gdn_chunk_size,
+        use_tokamax=True,
     )
     gdn_flat = gdn_out.reshape(bsz, seq_len, cfg.gdn_v_heads * cfg.gdn_head_dim)
     gated = rms_norm(gdn_flat, gdn_params["out_norm"], cfg.rms_norm_eps) * z

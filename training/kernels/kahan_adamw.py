@@ -99,7 +99,7 @@ def bf16_kahan_adamw(
         bc1 = 1.0 - (b1 ** count.astype(jnp.float32))
         bc2 = 1.0 - (b2 ** count.astype(jnp.float32))
 
-        def step_leaf(g, p, c_prev, m_prev, v_prev, ms_prev, vs_prev):
+        def _update_array(g, p, c_prev, m_prev, v_prev, ms_prev, vs_prev):
             g_f = g.astype(jnp.float32)
             p_bf16 = p.astype(jnp.bfloat16)
             p_f = p_bf16.astype(jnp.float32)
@@ -121,8 +121,6 @@ def bf16_kahan_adamw(
             decay_term = weight_decay * p_f if p.ndim >= 2 else 0.0
             delta = -lr * (m_hat / (jnp.sqrt(v_hat) + eps) + decay_term)
 
-            # Kahan compensated update in BF16:
-            # y = delta - comp; p_next = bf16(p + y); comp_next = bf16((p_next - p) - y)
             y = delta - c_f
             p_next_bf16 = (p_f + y).astype(jnp.bfloat16)
             comp_next = ((p_next_bf16.astype(jnp.float32) - p_f) - y).astype(jnp.bfloat16)
@@ -135,7 +133,40 @@ def bf16_kahan_adamw(
                 m_out, ms_out = m_new_f.astype(jnp.bfloat16), ms_prev
                 v_out, vs_out = v_new_f.astype(jnp.float32), vs_prev
 
-            return _LeafStepResult(applied_update, comp_next, m_out, v_out, ms_out, vs_out)
+            return applied_update, comp_next, m_out, v_out, ms_out, vs_out
+
+        def step_leaf(g, p, c_prev, m_prev, v_prev, ms_prev, vs_prev):
+            # Chunk large unsharded tensors (>64M elements, e.g. embed_tokens/lm_head) via lax.scan
+            # to avoid 18+ GiB FP32 temporary HBM spikes during blockwise dequantization.
+            if moment_precision == "int8_blockwise_mv" and p.size > 64_000_000 and p.ndim == 2:
+                n_chunks = 16
+                if p.shape[0] % n_chunks == 0 and (p.size // n_chunks) % block_size == 0:
+                    rows_per = p.shape[0] // n_chunks
+                    blocks_per = (rows_per * p.shape[1]) // block_size
+                    xs = (
+                        g.reshape(n_chunks, rows_per, p.shape[1]),
+                        p.reshape(n_chunks, rows_per, p.shape[1]),
+                        c_prev.reshape(n_chunks, rows_per, p.shape[1]),
+                        m_prev.reshape(n_chunks, blocks_per, block_size),
+                        v_prev.reshape(n_chunks, blocks_per, block_size),
+                        ms_prev.reshape(n_chunks, blocks_per),
+                        vs_prev.reshape(n_chunks, blocks_per),
+                    )
+
+                    def _scan_body(_, chunk):
+                        return None, _update_array(*chunk)
+
+                    _, outs = jax.lax.scan(_scan_body, None, xs)
+                    return _LeafStepResult(
+                        outs[0].reshape(p.shape),
+                        outs[1].reshape(p.shape),
+                        outs[2].reshape(m_prev.shape),
+                        outs[3].reshape(v_prev.shape),
+                        outs[4].reshape(ms_prev.shape),
+                        outs[5].reshape(vs_prev.shape),
+                    )
+
+            return _LeafStepResult(*_update_array(g, p, c_prev, m_prev, v_prev, ms_prev, vs_prev))
 
         leaves_out = jax.tree.map(
             step_leaf,

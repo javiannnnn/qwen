@@ -383,10 +383,13 @@ def run_mfu_sweep(
             if best_row is None or row["achieved_tflops_s"] > best_row["achieved_tflops_s"]:
                 best_row = row
                 best_cfg_tuple = (label, q_mode, c_size, remat, bsz, s_len)
-            del st, params, batch, step_fn
-            gc.collect()
         except Exception as exc:
             row = {"label": label, "status": f"error: {type(exc).__name__}: {exc}"}
+        finally:
+            for _name in ("st", "params", "batch", "step_fn"):
+                if _name in locals():
+                    del locals()[_name]
+            gc.collect()
         print(json.dumps(row), flush=True)
         sweep_rows.append(row)
 
