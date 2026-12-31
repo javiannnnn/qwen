@@ -93,19 +93,21 @@ profiles:
     gdn_chunk_size: 256  # Matches TPU v6e 256x256 MXU (fallback: 128 if VMEM tight)
     buckets:
       16384:
-        ici_fsdp_parallelism: 8
-        ici_context_parallelism: 1
+        # Unified FSDP=4 x CP=2 across 16k and 32k avoids mid-epoch mesh resharding
+        # and XLA recompilation stalls while retaining >96% of FSDP=8 throughput.
+        ici_fsdp_parallelism: 4
+        ici_context_parallelism: 2
         ici_tensor_parallelism: 1
         per_device_batch_size: 1
         grad_accum_steps: 8
-        remat_policy: "selective"  # ~22.6 GiB/chip HBM
+        remat_policy: "selective"
       32768:
         ici_fsdp_parallelism: 4
         ici_context_parallelism: 2  # FSDP shards params across all 8 chips (fsdp, context)
         ici_tensor_parallelism: 1
         per_device_batch_size: 1
         grad_accum_steps: 8
-        remat_policy: "selective"  # ~23.5 GiB/chip HBM
+        remat_policy: "selective"
       131072:
         ici_fsdp_parallelism: 1
         ici_context_parallelism: 8  # Sequence-mode CP for GDN + Ring Splash Attn; weights sharded across 8 chips
@@ -167,21 +169,52 @@ profiles:
 # ---------------------------------------------------------------------------
 gspo:
   tasks_per_step: 32
+  group_size_initial: 4
   group_size_v6e_8: 8
   group_size_v6e_32: 16
-  # Reference-free GSPO: eliminates 17.9 GiB frozen ref model + 25% extra forward pass
+  # Multi-step rollout buffering amortizes colocated HBM swap on 8-chip slices
+  buffered_steps_per_swap: 4
+  ppo_epochs_per_buffer: 2
+  max_staleness_steps: 2
+  # Reference-free GSPO with automated entropy circuit breaker and optional r=64 LoRA
   kl_coef: 0.0
-  # DAPO asymmetric clipping preserves exploration entropy without KL penalty
+  entropy_circuit_breaker:
+    entropy_floor_nats: 0.12
+    max_relative_drop: 0.50
+    patience_steps: 20
+    fallback_kl_coef: 0.005
+    lr_decay_factor: 0.5
+  # DAPO asymmetric clipping + centered advantage (no std-dev division explosion)
   clip_low: 0.20
   clip_high: 0.28
-  # Prefix-DAG GSPO: compute shared prompt + turn-k OverlayFS fork prefix ONCE per group
-  use_prefix_dag_trainer: true
+  center_advantage_without_std: true
+  mask_timeout_trajectories: true
+  max_logprob_gap_nats: 0.50
+  # Deterministic partial credit breaks 0/8 reward ties without LLM judges
+  partial_credit_weight: 0.30
+  full_pass_weight: 0.70
+  # High-rank all-linear LoRA canary for GSPO (eliminates HBM swap + gives zero-HBM ref policy)
+  lora:
+    enabled: false
+    canary_rank: 64
+    canary_alpha: 128.0
+    target_modules: ["qkv", "out_proj", "gdn_in", "gdn_out", "ffn_gate", "ffn_up", "ffn_down"]
+  # Pack variable-length GSPO trajectories into static 32k containers with segment_ids
+  pack_rollout_batches: true
+  # Defer custom Prefix-DAG split-KV until XProf confirms trainer > 25% of step wall clock
+  use_prefix_dag_trainer: false
   fork_after_exploration_turn_k: 4
   fork_branch_factor: 4
+  # Progressive rollout token cap cuts early circular debugging loops
+  rollout_length_curriculum:
+    early_max_tokens: 12288
+    late_max_tokens: 32768
+    ramp_after_step: 150
   # Active-Frontier + Cooldown curriculum warm-started from Week-3 RFT pass/fail outcomes
   curriculum:
     mode: "active_frontier_cooldown"
     warm_start_from_rft_logs: true
+    order_frontier_medium_first: true
     cooldown_reprobe_prob: 0.05
     cooldown_probe_group_size: 2
     dynamic_fill_to_full_batch: true  # Always deliver 32 non-zero-variance groups to trainer
@@ -189,20 +222,21 @@ gspo:
   rollout_engine:
     backend: "vllm_tpu_tpu_inference"
     # On v6e-8 (31.25 GiB/chip), INT8 text-only 9B weights are 8.95 GB -> fits on 1 chip!
-    # DP=8, TP=1 eliminates all 64 ICI AllReduces per decode token and doubles HBM weight BW.
+    # At 12k early cap (241 MiB/stream), 48-64 concurrent streams/chip lift decode intensity 3x.
     v6e_8_layout:
       dp_replicas: 8
       tensor_parallel_size: 1
       weight_quantization: "int8"
       kv_cache_dtype: "fp8"
-      max_num_seqs_per_replica: 16
+      max_num_seqs_per_replica: 48
       enable_hybrid_prefix_caching: true
+      enable_prompt_lookup_speculative: true
     v5e_8_layout:
       dp_replicas: 4
       tensor_parallel_size: 2
       weight_quantization: "int8"
       kv_cache_dtype: "fp8"
-      max_num_seqs_per_replica: 12
+      max_num_seqs_per_replica: 24
       enable_hybrid_prefix_caching: true
     v6e_32_disaggregated_async:
       # 3 hosts (24 chips) dedicated DP=24/TP=1 rollouts + 1 host (8 chips) dedicated FSDP=8 trainer
@@ -210,10 +244,13 @@ gspo:
       trainer_chips: 8
       max_policy_staleness_steps: 1
       weight_sync_transport: "ici_async_dma"
-    # Overlap CPU sandbox test execution on 240/360 host vCPUs behind TPU inference/training
+    # Circular async slot pool + read-only tmpfs OverlayFS warm caches on 240/360 host vCPUs
+    async_circular_slot_pool: true
+    warm_dependency_cache_readonly: true
+    immutable_test_suite_mount: true
     async_sandbox_oversampling: 1.25
     sandbox_hard_kill_seconds: 90
-    # Guard INT8 rollout vs BF16 actor log-prob mismatch via logged rollout log-probs
+    # Guard INT8 rollout vs BF16 actor log-prob mismatch via logged rollout log-probs + TIS filter
     use_rollout_logged_logprobs_for_pi_old: true
 
 xla_flags:
