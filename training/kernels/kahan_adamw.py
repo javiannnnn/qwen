@@ -28,6 +28,14 @@ class KahanAdamWState(NamedTuple):
     v_scale: optax.Updates
 
 
+def _zero_blockwise_int8(shape: tuple[int, ...], block_size: int = 128) -> tuple[jax.Array, jax.Array]:
+    n = 1
+    for dim in shape:
+        n *= dim
+    n_blocks = (n + block_size - 1) // block_size
+    return jnp.zeros((n_blocks, block_size), dtype=jnp.int8), jnp.zeros((n_blocks,), dtype=jnp.float16)
+
+
 def _quantize_blockwise_int8(x: jax.Array, block_size: int = 128) -> tuple[jax.Array, jax.Array]:
     flat = x.astype(jnp.float32).reshape(-1)
     n = flat.shape[0]
@@ -66,10 +74,10 @@ def bf16_kahan_adamw(
     def init_fn(params: optax.Params) -> KahanAdamWState:
         comp = jax.tree.map(lambda p: jnp.zeros_like(p, dtype=jnp.bfloat16), params)
         if moment_precision == "int8_blockwise_mv":
-            m_q = jax.tree.map(lambda p: _quantize_blockwise_int8(jnp.zeros_like(p), block_size)[0], params)
-            m_s = jax.tree.map(lambda p: _quantize_blockwise_int8(jnp.zeros_like(p), block_size)[1], params)
-            v_q = jax.tree.map(lambda p: _quantize_blockwise_int8(jnp.zeros_like(p), block_size)[0], params)
-            v_s = jax.tree.map(lambda p: _quantize_blockwise_int8(jnp.zeros_like(p), block_size)[1], params)
+            m_q = jax.tree.map(lambda p: _zero_blockwise_int8(p.shape, block_size)[0], params)
+            m_s = jax.tree.map(lambda p: _zero_blockwise_int8(p.shape, block_size)[1], params)
+            v_q = jax.tree.map(lambda p: _zero_blockwise_int8(p.shape, block_size)[0], params)
+            v_s = jax.tree.map(lambda p: _zero_blockwise_int8(p.shape, block_size)[1], params)
             return KahanAdamWState(jnp.zeros((), dtype=jnp.int32), comp, m_q, v_q, m_s, v_s)
 
         m = jax.tree.map(lambda p: jnp.zeros_like(p, dtype=jnp.bfloat16), params)

@@ -387,6 +387,7 @@ def run_mfu_sweep(
             gc.collect()
         except Exception as exc:
             row = {"label": label, "status": f"error: {type(exc).__name__}: {exc}"}
+        print(json.dumps(row), flush=True)
         sweep_rows.append(row)
 
     # Sustained stability + XProf capture on the winning configuration
