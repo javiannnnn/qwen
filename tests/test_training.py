@@ -107,14 +107,18 @@ def test_chunkwise_wy_gdn_matches_naive_and_isolates_segments() -> None:
     )
 
     o_naive, s_naive = naive_gdn_scan(q, k, v, beta, decay, segment_ids=seg)
-    o_chunk, s_chunk = chunkwise_wy_gdn(q, k, v, beta, decay, segment_ids=seg, chunk_size=8)
+    o_chunk, s_chunk = chunkwise_wy_gdn(
+        q, k, v, beta, decay, segment_ids=seg, chunk_size=8, precision=jax.lax.Precision.HIGHEST
+    )
 
     assert float(jnp.max(jnp.abs(o_naive - o_chunk))) < 1e-4
     assert float(jnp.max(jnp.abs(s_naive - s_chunk))) < 1e-4
 
     # Negative control: perturbing document 1 must not change document 2 outputs at all
     v_perturbed = v.at[:, :11].set(v[:, :11] * 10.0 + 3.0)
-    o_chunk_pert, _ = chunkwise_wy_gdn(q, k, v_perturbed, beta, decay, segment_ids=seg, chunk_size=8)
+    o_chunk_pert, _ = chunkwise_wy_gdn(
+        q, k, v_perturbed, beta, decay, segment_ids=seg, chunk_size=8, precision=jax.lax.Precision.HIGHEST
+    )
     assert float(jnp.max(jnp.abs(o_chunk[:, 11:28] - o_chunk_pert[:, 11:28]))) == 0.0
 
 

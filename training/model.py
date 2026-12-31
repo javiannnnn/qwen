@@ -78,6 +78,11 @@ def init_model_params(
     def _w(k: jax.Array, shape: tuple[int, ...], std: float = 0.02) -> jax.Array:
         return (jax.random.normal(k, shape, dtype=jnp.float32) * std).astype(dtype)
 
+    # Xavier-scaled GDN value init prevents 50x RMSNorm backward gradient amplification;
+    # residual output projections scale by 1/sqrt(2 * num_layers).
+    gdn_v_std = float(1.0 / jnp.sqrt(float(d)))
+    resid_std = float(0.02 / jnp.sqrt(float(2 * max(cfg.num_hidden_layers, 1))))
+
     keys = jax.random.split(key, 4 + cfg.num_hidden_layers * 12)
     ki = 0
 
@@ -96,7 +101,7 @@ def init_model_params(
             "ffn": {
                 "gate": _w(keys[ki], (d, ff)),
                 "up": _w(keys[ki + 1], (d, ff)),
-                "down": _w(keys[ki + 2], (ff, d)),
+                "down": _w(keys[ki + 2], (ff, d), std=resid_std),
             },
         }
         ki += 3
@@ -109,22 +114,22 @@ def init_model_params(
                 "q_gate": _w(keys[ki + 1], (d, q_dim)),
                 "k_proj": _w(keys[ki + 2], (d, kv_dim)),
                 "v_proj": _w(keys[ki + 3], (d, kv_dim)),
-                "o_proj": _w(keys[ki + 4], (q_dim, d)),
+                "o_proj": _w(keys[ki + 4], (q_dim, d), std=resid_std),
             }
             ki += 5
         else:
             k_dim = cfg.gdn_k_heads * cfg.gdn_head_dim
             v_dim = cfg.gdn_v_heads * cfg.gdn_head_dim
             layer["gdn"] = {
-                "q_proj": _w(keys[ki], (d, k_dim)),
-                "k_proj": _w(keys[ki + 1], (d, k_dim)),
-                "v_proj": _w(keys[ki + 2], (d, v_dim)),
+                "q_proj": _w(keys[ki], (d, k_dim), std=gdn_v_std),
+                "k_proj": _w(keys[ki + 1], (d, k_dim), std=gdn_v_std),
+                "v_proj": _w(keys[ki + 2], (d, v_dim), std=gdn_v_std),
                 "z_proj": _w(keys[ki + 3], (d, v_dim)),
                 "beta_proj": _w(keys[ki + 4], (d, cfg.gdn_v_heads)),
                 "decay_proj": _w(keys[ki + 5], (d, cfg.gdn_v_heads)),
                 "conv_w": jnp.ones((cfg.gdn_conv_kernel, k_dim), dtype=dtype) * (1.0 / cfg.gdn_conv_kernel),
                 "out_norm": jnp.ones((v_dim,), dtype=dtype),
-                "o_proj": _w(keys[ki + 6], (v_dim, d)),
+                "o_proj": _w(keys[ki + 6], (v_dim, d), std=resid_std),
             }
             ki += 7
 

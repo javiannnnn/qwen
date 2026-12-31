@@ -40,23 +40,23 @@ class ModelConfig:
 
     @classmethod
     def smoke_v6e1(cls) -> ModelConfig:
-        """Single-chip v6e-1 profile preserving 3:1 GDN/Full-Attn hybrid and 248k vocab."""
+        """Exact Qwen3.5-9B width (4096/12288) 4-layer 3:1 superblock for true v6e-1 MFU measurement."""
         return cls(
             vocab_size=248_320,
-            hidden_size=1024,
-            intermediate_size=3072,
-            num_hidden_layers=8,
-            attn_q_heads=8,
-            attn_kv_heads=2,
-            attn_head_dim=128,
-            gdn_k_heads=4,
-            gdn_v_heads=8,
+            hidden_size=4096,
+            intermediate_size=12_288,
+            num_hidden_layers=4,
+            attn_q_heads=16,
+            attn_kv_heads=4,
+            attn_head_dim=256,
+            gdn_k_heads=16,
+            gdn_v_heads=32,
             gdn_head_dim=128,
-            gdn_chunk_size=128,
-            remat_policy="selective",
+            gdn_chunk_size=64,
+            remat_policy="full",
             quantization_mode="aqt_int8_fwd",
-            cce_token_chunk_size=256,
-            cce_vocab_chunk_size=16_384,
+            cce_token_chunk_size=1024,
+            cce_vocab_chunk_size=32_768,
         )
 
     @classmethod

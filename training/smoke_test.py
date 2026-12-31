@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import gc
 import json
 from pathlib import Path
 import statistics
@@ -180,7 +181,8 @@ def run_smoke_test(
     non_embed_params = total_params - embed_and_head
 
     # 1. SFT benchmark
-    opt_cfg = OptimizerConfig(peak_lr=7e-6, moment_precision="bf16_m_fp32_v")
+    moment_prec = "int8_blockwise_mv" if profile == "v6e1" else "bf16_m_fp32_v"
+    opt_cfg = OptimizerConfig(peak_lr=7e-6, moment_precision=moment_prec)
     sft_tx = build_sft_optimizer(opt_cfg, total_steps=100)
     sft_state = create_sft_state(params, sft_tx)
     sft_step = make_sft_train_step(model_cfg, sft_tx, active_capacity=active_cap)
@@ -305,12 +307,11 @@ def run_mfu_sweep(
 
     if profile == "v6e1":
         configs = [
-            ("bf16_c128_s2048", "bf16", 128, "selective", 2, 2048),
-            ("int8fwd_c128_s2048", "aqt_int8_fwd", 128, "selective", 2, 2048),
-            ("int8fwdbwd_c128_s2048", "aqt_int8_fwdbwd", 128, "selective", 2, 2048),
-            ("int8fwdbwd_c256_s2048", "aqt_int8_fwdbwd", 256, "selective", 2, 2048),
-            ("int8fwdbwd_c256_s4096", "aqt_int8_fwdbwd", 256, "selective", 2, 4096),
-            ("int8fwdbwd_c256_s8192_fullremat", "aqt_int8_fwdbwd", 256, "full", 1, 8192),
+            ("bf16_c64_b2s4096", "bf16", 64, "full", 2, 4096),
+            ("int8fwd_c64_b2s4096", "aqt_int8_fwd", 64, "full", 2, 4096),
+            ("int8fwdbwd_c64_b2s4096", "aqt_int8_fwdbwd", 64, "full", 2, 4096),
+            ("int8fwdbwd_c128_b2s4096", "aqt_int8_fwdbwd", 128, "full", 2, 4096),
+            ("int8fwdbwd_c64_b4s4096", "aqt_int8_fwdbwd", 64, "full", 4, 4096),
         ]
         base_cfg = ModelConfig.smoke_v6e1()
         align = 256
@@ -342,7 +343,8 @@ def run_mfu_sweep(
             params = init_model_params(k_init, cfg, dtype=jnp.bfloat16)
             total_p = count_parameters(params)
             non_embed_p = total_p - params["embed_tokens"].size - params["lm_head"].size
-            tx = build_sft_optimizer(OptimizerConfig(peak_lr=7e-6), total_steps=500)
+            moment_prec = "int8_blockwise_mv" if profile == "v6e1" else "bf16_m_fp32_v"
+            tx = build_sft_optimizer(OptimizerConfig(peak_lr=7e-6, moment_precision=moment_prec), total_steps=500)
             st = create_sft_state(params, tx)
             step_fn = make_sft_train_step(cfg, tx, active_capacity=active_cap)
             batch = _make_synthetic_sft_batch(k_batch, bsz, s_len, cfg.vocab_size)
@@ -381,6 +383,8 @@ def run_mfu_sweep(
             if best_row is None or row["achieved_tflops_s"] > best_row["achieved_tflops_s"]:
                 best_row = row
                 best_cfg_tuple = (label, q_mode, c_size, remat, bsz, s_len)
+            del st, params, batch, step_fn
+            gc.collect()
         except Exception as exc:
             row = {"label": label, "status": f"error: {type(exc).__name__}: {exc}"}
         sweep_rows.append(row)
@@ -396,8 +400,9 @@ def run_mfu_sweep(
         }
     )
     win_cap = win_cfg.active_capacity(win_bsz * win_slen, align=align)
+    moment_prec = "int8_blockwise_mv" if profile == "v6e1" else "bf16_m_fp32_v"
     params = init_model_params(jax.random.PRNGKey(99), win_cfg, dtype=jnp.bfloat16)
-    tx = build_sft_optimizer(OptimizerConfig(peak_lr=7e-6), total_steps=10_000)
+    tx = build_sft_optimizer(OptimizerConfig(peak_lr=7e-6, moment_precision=moment_prec), total_steps=10_000)
     st = create_sft_state(params, tx)
     step_fn = make_sft_train_step(win_cfg, tx, active_capacity=win_cap)
     batch = _make_synthetic_sft_batch(jax.random.PRNGKey(100), win_bsz, win_slen, win_cfg.vocab_size)
@@ -424,8 +429,12 @@ def run_mfu_sweep(
         last_loss = float(metrics["loss"])
         sustained_steps += 1
 
+    sustained_mem = _device_memory_gib()
+    del st, params, batch, step_fn
+    gc.collect()
+
     # Also run GSPO LoRA smoke check
-    gspo_report = run_smoke_test(profile=profile, batch_size=win_bsz, seq_len=min(win_slen, 2048 if profile == "v6e1" else 64), trials=trials)
+    gspo_report = run_smoke_test(profile=profile, batch_size=min(win_bsz, 2), seq_len=min(win_slen, 4096 if profile == "v6e1" else 64), trials=trials)
 
     return {
         "hardware": gspo_report["hardware"],
@@ -438,7 +447,7 @@ def run_mfu_sweep(
             "step_ms_p95": round(sorted(step_times)[int(0.95 * (len(step_times) - 1))], 2) if step_times else 0.0,
             "first_loss": round(first_loss, 4),
             "last_loss": round(last_loss, 4),
-            "memory": _device_memory_gib(),
+            "memory": sustained_mem,
         },
         "gspo_lora": gspo_report["gspo_lora"],
     }

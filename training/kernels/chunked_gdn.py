@@ -5,7 +5,10 @@ import jax.numpy as jnp
 from jax import lax
 
 
-def _block_invert_unit_lower_triangular(strict_lower: jax.Array) -> jax.Array:
+def _block_invert_unit_lower_triangular(
+    strict_lower: jax.Array,
+    precision: lax.Precision = lax.Precision.DEFAULT,
+) -> jax.Array:
     """Invert (I + L) via recursive block-doubling in FP32 for TPU MXU parallelism."""
     c = strict_lower.shape[-1]
     eye = jnp.eye(c, dtype=jnp.float32)
@@ -13,8 +16,6 @@ def _block_invert_unit_lower_triangular(strict_lower: jax.Array) -> jax.Array:
 
     step = 2
     while step < c:
-        n_blocks = c // step
-        m_blocks = inv.reshape(*strict_lower.shape[:-2], n_blocks, step, n_blocks, step)
         if step * 2 <= c:
             half = step
             n_pairs = c // (2 * half)
@@ -27,9 +28,7 @@ def _block_invert_unit_lower_triangular(strict_lower: jax.Array) -> jax.Array:
             b_blk = l_reshaped[..., diag_idx, 1, :, diag_idx, 0, :]
 
             # Off-diagonal block of (I + L)^{-1}: -D^{-1} B A^{-1}
-            off = -jnp.einsum(
-                "...ij,...jk,...kl->...il", d_inv, b_blk, a_inv, precision=lax.Precision.HIGHEST
-            )
+            off = -jnp.einsum("...ij,...jk,...kl->...il", d_inv, b_blk, a_inv, precision=precision)
             inv_reshaped = inv_reshaped.at[..., diag_idx, 1, :, diag_idx, 0, :].set(off)
             inv = inv_reshaped.reshape(strict_lower.shape)
         step *= 2
@@ -128,12 +127,12 @@ def chunkwise_wy_gdn(
     segment_ids: jax.Array | None = None,
     chunk_size: int = 128,
     init_state: jax.Array | None = None,
+    precision: lax.Precision = lax.Precision.DEFAULT,
 ) -> tuple[jax.Array, jax.Array]:
     """Chunkwise WY Gated DeltaNet with GQA shared key Gram and exact segment_ids reset.
 
-    Computes Q@K^T and K@K^T over H_k heads before broadcasting to H_v, uses FP32 block-doubling
-    triangular inversion for intra-chunk WY factors, and resets recurrent state across document
-    boundaries with zero leakage.
+    Computes Q@K^T, K@K^T, and WY inversion per chunk inside lax.scan to keep VMEM/HBM
+    activation footprint bounded, using native TPU MXU precision by default.
     """
     bsz, seq_len, h_k, d = q.shape
     h_v = v.shape[2]
@@ -158,45 +157,16 @@ def chunkwise_wy_gdn(
         seg = jnp.ones((bsz, seq_len), dtype=jnp.int32) if segment_ids is None else segment_ids.astype(jnp.int32)
 
     n_chunks = q.shape[1] // c
-    q_c = q.astype(jnp.float32).reshape(bsz, n_chunks, c, h_k, d)
-    k_c = k.astype(jnp.float32).reshape(bsz, n_chunks, c, h_k, d)
-    v_c = v.astype(jnp.float32).reshape(bsz, n_chunks, c, h_v, d)
+    q_c = q.reshape(bsz, n_chunks, c, h_k, d)
+    k_c = k.reshape(bsz, n_chunks, c, h_k, d)
+    v_c = v.reshape(bsz, n_chunks, c, h_v, d)
     b_c = beta.astype(jnp.float32).reshape(bsz, n_chunks, c, h_v)
     log_g_c = jnp.log(jnp.clip(decay.astype(jnp.float32), 1e-6, 1.0)).reshape(bsz, n_chunks, c, h_v)
     seg_c = seg.reshape(bsz, n_chunks, c)
 
-    # GQA-shared Gram matrices computed once over H_k heads, then broadcast to H_v.
-    kk_hk = jnp.einsum("bnihd,bnjhd->bnhij", k_c, k_c, precision=lax.Precision.HIGHEST)
-    qk_hk = jnp.einsum("bnihd,bnjhd->bnhij", q_c, k_c, precision=lax.Precision.HIGHEST)
-    kk_hv = jnp.repeat(kk_hk, repeats, axis=2)
-    qk_hv = jnp.repeat(qk_hk, repeats, axis=2)
-
-    # Intra-chunk causal + same-segment mask
     tril_strict = jnp.tril(jnp.ones((c, c), dtype=jnp.bool_), k=-1)
     tril_incl = jnp.tril(jnp.ones((c, c), dtype=jnp.bool_), k=0)
-    same_seg_mat = (seg_c[:, :, None, :, None] == seg_c[:, :, None, None, :]) & (seg_c[:, :, None, :, None] > 0)
-
-    # Cumulative log-decay within each chunk (valid because cross-segment entries are masked out)
-    cum_log_g = jnp.cumsum(log_g_c, axis=2)
-    # Pairwise decay exp(cum_log_g[i] - cum_log_g[j]) for i >= j
-    log_decay_diff = cum_log_g.transpose(0, 1, 3, 2)[..., :, None] - cum_log_g.transpose(0, 1, 3, 2)[..., None, :]
-    log_decay_diff = jnp.where(tril_incl & same_seg_mat, jnp.clip(log_decay_diff, -40.0, 40.0), -40.0)
-    decay_mat = jnp.where(tril_incl & same_seg_mat, jnp.exp(log_decay_diff), 0.0)
-
-    b_hv = b_c.transpose(0, 1, 3, 2)
-    strict_mask = tril_strict & same_seg_mat
-    l_mat = jnp.where(strict_mask, b_hv[..., :, None] * decay_mat * kk_hv, 0.0)
-    wy_inv = _block_invert_unit_lower_triangular(l_mat)
-
-    # Pre-multiply intra-chunk scaled k and v factors
-    k_hv = jnp.repeat(k_c, repeats, axis=3).transpose(0, 1, 3, 2, 4)
-    q_hv = jnp.repeat(q_c, repeats, axis=3).transpose(0, 1, 3, 2, 4)
-    v_hv = v_c.transpose(0, 1, 3, 2, 4)
-
-    # First token's segment in each chunk determines whether each position inherits S_prev
-    chunk_valid = seg_c > 0
-    # Cumulative decay from start of chunk for tokens that share the incoming segment
-    decay_from_start = jnp.exp(jnp.clip(cum_log_g.transpose(0, 1, 3, 2), -40.0, 40.0))
+    pos_idx = jnp.arange(c, dtype=jnp.int32)[None, :]
 
     if init_state is None:
         s0 = jnp.zeros((bsz, h_v, d, d), dtype=jnp.float32)
@@ -206,27 +176,46 @@ def chunkwise_wy_gdn(
 
     def scan_chunks(carry, chunk_inputs):
         s_prev, prev_seg = carry
-        wy_i, qk_i, dec_mat_i, dec_start_i, q_i, k_i, v_i, b_i, seg_i, valid_i = chunk_inputs
+        q_k_i, k_k_i, v_i_raw, b_i_raw, log_g_i, seg_i = chunk_inputs
+        valid_i = seg_i > 0
 
-        # Positions inheriting s_prev must match prev_seg (and be non-padding)
+        # GQA-shared Gram matrices over H_k heads, computed per chunk to avoid [N_chunks, H_v, C, C] HBM bloat
+        kk_hk = jnp.einsum("bihd,bjhd->bhij", k_k_i, k_k_i, precision=precision, preferred_element_type=jnp.float32)
+        qk_hk = jnp.einsum("bihd,bjhd->bhij", q_k_i, k_k_i, precision=precision, preferred_element_type=jnp.float32)
+        kk_hv = jnp.repeat(kk_hk, repeats, axis=1)
+        qk_hv = jnp.repeat(qk_hk, repeats, axis=1)
+
+        same_seg_mat = (seg_i[:, None, :, None] == seg_i[:, None, None, :]) & (seg_i[:, None, :, None] > 0)
+        cum_log_g = jnp.cumsum(log_g_i, axis=1).transpose(0, 2, 1)
+        log_decay_diff = cum_log_g[..., :, None] - cum_log_g[..., None, :]
+        log_decay_diff = jnp.where(tril_incl & same_seg_mat, jnp.clip(log_decay_diff, -40.0, 40.0), -40.0)
+        dec_mat_i = jnp.where(tril_incl & same_seg_mat, jnp.exp(log_decay_diff), 0.0)
+
+        b_i = b_i_raw.transpose(0, 2, 1)
+        l_mat = jnp.where(tril_strict & same_seg_mat, b_i[..., :, None] * dec_mat_i * kk_hv, 0.0)
+        wy_i = _block_invert_unit_lower_triangular(l_mat, precision=precision)
+
+        k_i = jnp.repeat(k_k_i, repeats, axis=2).transpose(0, 2, 1, 3)
+        q_i = jnp.repeat(q_k_i, repeats, axis=2).transpose(0, 2, 1, 3)
+        v_i = v_i_raw.transpose(0, 2, 1, 3).astype(jnp.float32)
+
+        dec_start_i = jnp.exp(jnp.clip(cum_log_g, -40.0, 40.0))
         inherits_prev = ((seg_i == prev_seg[:, None]) & valid_i).astype(jnp.float32)
         gamma_prev = dec_start_i * inherits_prev[:, None, :]
 
-        # u_i = wy_inv @ (b_i * (v_i - gamma_prev * (S_prev^T k_i)))
-        s_prev_k = jnp.einsum("bhkd,bhck->bhcd", s_prev, k_i, precision=lax.Precision.HIGHEST)
+        s_prev_k = jnp.einsum("bhkd,bhck->bhcd", s_prev, k_i, precision=precision, preferred_element_type=jnp.float32)
         rhs = b_i[..., None] * (v_i - gamma_prev[..., None] * s_prev_k)
         rhs = rhs * valid_i[:, None, :, None].astype(jnp.float32)
-        u_i = jnp.einsum("bhij,bhjd->bhid", wy_i, rhs, precision=lax.Precision.HIGHEST)
+        u_i = jnp.einsum("bhij,bhjd->bhid", wy_i, rhs, precision=precision, preferred_element_type=jnp.float32)
 
-        # Output = gamma_prev * (q_i @ S_prev) + (decay_mat * qk_i) @ u_i
         o_inter = gamma_prev[..., None] * jnp.einsum(
-            "bhck,bhkd->bhcd", q_i, s_prev, precision=lax.Precision.HIGHEST
+            "bhck,bhkd->bhcd", q_i, s_prev, precision=precision, preferred_element_type=jnp.float32
         )
-        o_intra = jnp.einsum("bhij,bhjd->bhid", dec_mat_i * qk_i, u_i, precision=lax.Precision.HIGHEST)
+        o_intra = jnp.einsum(
+            "bhij,bhjd->bhid", dec_mat_i * qk_hv, u_i, precision=precision, preferred_element_type=jnp.float32
+        )
         o_chunk = (o_inter + o_intra) * valid_i[:, None, :, None].astype(jnp.float32)
 
-        # Last valid segment in this chunk (fallback to prev_seg if all padding)
-        pos_idx = jnp.arange(c, dtype=jnp.int32)[None, :]
         last_valid_pos = jnp.max(jnp.where(valid_i, pos_idx, 0), axis=-1)
         has_any_valid = jnp.any(valid_i, axis=-1)
         last_seg = jnp.where(
@@ -235,40 +224,30 @@ def chunkwise_wy_gdn(
             prev_seg,
         )
 
-        # Decay of each token to the end of the last valid segment in this chunk
-        last_cum_log_g = jnp.take_along_axis(
-            jnp.log(jnp.maximum(dec_start_i, 1e-30)),
-            last_valid_pos[:, None, None],
-            axis=-1,
-        )
+        last_cum_log_g = jnp.take_along_axis(cum_log_g, last_valid_pos[:, None, None], axis=-1)
         same_as_last = ((seg_i == last_seg[:, None]) & valid_i).astype(jnp.float32)
-        dec_to_end = jnp.exp(
-            jnp.clip(last_cum_log_g - jnp.log(jnp.maximum(dec_start_i, 1e-30)), -40.0, 40.0)
-        ) * same_as_last[:, None, :]
+        dec_to_end = jnp.exp(jnp.clip(last_cum_log_g - cum_log_g, -40.0, 40.0)) * same_as_last[:, None, :]
 
-        # Keep s_prev only if the last segment equals prev_seg (no document boundary reset)
         keep_prev = ((last_seg == prev_seg) & has_any_valid).astype(jnp.float32)
         carry_decay = jnp.where(
             has_any_valid[:, None],
             jnp.exp(jnp.clip(last_cum_log_g.squeeze(-1), -40.0, 40.0)) * keep_prev[:, None],
             jnp.ones((bsz, h_v), dtype=jnp.float32),
         )
-        s_update = jnp.einsum("bhc,bhck,bhcd->bhkd", dec_to_end, k_i, u_i, precision=lax.Precision.HIGHEST)
+        s_update = jnp.einsum(
+            "bhc,bhck,bhcd->bhkd", dec_to_end, k_i, u_i, precision=precision, preferred_element_type=jnp.float32
+        )
         s_next = s_prev * carry_decay[:, :, None, None] + s_update
 
         return (s_next, last_seg), o_chunk.transpose(0, 2, 1, 3)
 
     chunk_xs = (
-        jnp.swapaxes(wy_inv, 0, 1),
-        jnp.swapaxes(qk_hv, 0, 1),
-        jnp.swapaxes(decay_mat, 0, 1),
-        jnp.swapaxes(decay_from_start, 0, 1),
-        jnp.swapaxes(q_hv, 0, 1),
-        jnp.swapaxes(k_hv, 0, 1),
-        jnp.swapaxes(v_hv, 0, 1),
-        jnp.swapaxes(b_hv, 0, 1),
+        jnp.swapaxes(q_c, 0, 1),
+        jnp.swapaxes(k_c, 0, 1),
+        jnp.swapaxes(v_c, 0, 1),
+        jnp.swapaxes(b_c, 0, 1),
+        jnp.swapaxes(log_g_c, 0, 1),
         jnp.swapaxes(seg_c, 0, 1),
-        jnp.swapaxes(chunk_valid, 0, 1),
     )
     (s_final, _), o_chunks = lax.scan(scan_chunks, (s0, prev_seg0), chunk_xs)
     o_full = jnp.swapaxes(o_chunks, 0, 1).reshape(bsz, n_chunks * c, h_v, d)[:, :seq_len]
