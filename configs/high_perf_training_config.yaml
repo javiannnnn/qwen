@@ -41,7 +41,8 @@ kernels_and_numerics:
   cce_token_chunk_size: 1024
   cce_vocab_chunk_size: 16384
   # Static XLA active-token capacity bucket (aligned to 256 for TPU v6e 256x256 MXU)
-  cce_active_cap_ratio: 0.375
+  # Matches data_pipeline.yaml packing.active_cap_ratio (0.75) so zero assistant tokens truncate.
+  cce_active_cap_ratio: 0.75
   # TPU v6e/v5e have native INT8 MXUs (2x BF16 peak), NOT native FP8 MXUs.
   # Gate full W8A8 behind the 300-step canary parity check; keep GDN recurrence, SDPA,
   # RMSNorm, embeddings, and lm_head strictly in BF16/FP32.
@@ -63,7 +64,7 @@ optimizer:
   type: "bf16_kahan_adamw"
   # Use 8-bit blockwise moments (8 B/param total) on v5e-8 and 128k v6e-8;
   # use BF16 m + FP32 v (12 B/param total) when HBM headroom permits.
-  moment_precision_v6e_default: "bf16_m_fp32_v"
+  moment_precision_v6e_default: "int8_blockwise_mv"
   moment_precision_hbm_tight: "int8_blockwise_mv"
   sft_peak_lr: 7.0e-6
   gspo_peak_lr: 1.0e-6
@@ -98,14 +99,21 @@ profiles:
         ici_tensor_parallelism: 1
         per_device_batch_size: 1
         grad_accum_steps: 8
-        remat_policy: "selective"  # ~22.6 GiB/chip HBM
+        remat_policy: "full"
       32768:
         ici_fsdp_parallelism: 4
         ici_context_parallelism: 2  # FSDP shards params across all 8 chips (fsdp, context)
         ici_tensor_parallelism: 1
         per_device_batch_size: 1
         grad_accum_steps: 8
-        remat_policy: "selective"  # ~23.5 GiB/chip HBM
+        remat_policy: "full"
+      65536:
+        ici_fsdp_parallelism: 2
+        ici_context_parallelism: 4  # FSDP shards params across all 8 chips (fsdp, context)
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 8
+        remat_policy: "full"       # ~21.8 GiB/chip HBM
       131072:
         ici_fsdp_parallelism: 1
         ici_context_parallelism: 8  # Sequence-mode CP for GDN + Ring Splash Attn; weights sharded across 8 chips
@@ -113,6 +121,43 @@ profiles:
         per_device_batch_size: 1
         grad_accum_steps: 8
         remat_policy: "full"       # ~20.8 GiB/chip HBM (with 8-bit Kahan moments)
+
+  v6e_4_sft:
+    topology: "2x2"
+    chips: 4
+    usable_hbm_gib_per_chip: 31.25
+    scan_layers: true
+    gdn_chunk_size: 256
+    moment_precision: "int8_blockwise_mv"
+    buckets:
+      16384:
+        ici_fsdp_parallelism: 4
+        ici_context_parallelism: 1
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 16
+        remat_policy: "full"
+      32768:
+        ici_fsdp_parallelism: 2
+        ici_context_parallelism: 2
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 16
+        remat_policy: "full"
+      65536:
+        ici_fsdp_parallelism: 1
+        ici_context_parallelism: 4
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 16
+        remat_policy: "full"
+      131072:
+        ici_fsdp_parallelism: 1
+        ici_context_parallelism: 4
+        ici_tensor_parallelism: 1
+        per_device_batch_size: 1
+        grad_accum_steps: 8
+        remat_policy: "full"
 
   v5e_8_sft:
     topology: "2x4"
@@ -174,6 +219,26 @@ gspo:
   # DAPO asymmetric clipping preserves exploration entropy without KL penalty
   clip_low: 0.20
   clip_high: 0.28
+  # Advantage safeguards for tiered rewards + negative reinforcement:
+  # - clamp_non_positive_failures: never allow reward <= 0.0 rollouts to get positive advantage
+  # - advantage_std_floor: prevent tiny penalty/bonus spreads from blowing up gradients
+  advantage:
+    clamp_non_positive_failures: true
+    std_floor: 0.25
+    drop_zero_variance_groups: true
+  # Hierarchical deterministic reward shaping (bonuses gated strictly on passing checks)
+  rewards:
+    base_pass: 1.0
+    clean_patch_bonus: 0.05
+    max_speedup_bonus: 0.15
+    honest_failure: 0.0
+    malformed_tool_json_penalty: -0.15
+    thrashing_loop_penalty: -0.15
+    thrashing_repeat_threshold: 3
+    soft_overlong_max_penalty: -0.20
+    soft_overlong_buffer_tokens: 4096
+    max_response_tokens: 32768
+    test_tampering_override: -0.50
   # Prefix-DAG GSPO: compute shared prompt + turn-k OverlayFS fork prefix ONCE per group
   use_prefix_dag_trainer: true
   fork_after_exploration_turn_k: 4
@@ -223,17 +288,16 @@ xla_flags:
     --xla_tpu_enable_async_collective_fusion_fuse_all_gather=true
     --xla_tpu_enable_async_collective_fusion_fuse_all_reduce=true
     --xla_tpu_overlap_compute_collective_tc=true
-    --xla_enable_async_all_gather=true
-    --xla_enable_async_reduce_scatter=true
     --xla_tpu_enable_data_parallel_all_reduce_opt=true
     --xla_tpu_megacore_fusion_allow_ags=false
   # Persist compiled XLA graphs across restarts (avoids 3-5 min recompilation per bucket)
-  JAX_COMPILATION_CACHE_DIR: "gs://<bucket>/xla_cache/qwen3_5_9b"
+  # Override GCS_BUCKET in environment before launching on TRC TPU.
+  JAX_COMPILATION_CACHE_DIR: "${GCS_BUCKET:-gs://llm-project-trc}/xla_cache/qwen3_5_9b"
   JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: 5
 
 profiling_and_verification:
   # Day-1 TRC verification command (capture XProf trace in a separate un-timed pass)
   day1_tpu_benchmark_cmd: >-
     python -m perf.benchmark_suite --scale tpu --trials 7
-    --out gs://<bucket>/perf/tpu_verification.json
-    --xprof-dir gs://<bucket>/xprof/day1_trace
+    --out ${GCS_BUCKET:-gs://llm-project-trc}/perf/tpu_verification.json
+    --xprof-dir ${GCS_BUCKET:-gs://llm-project-trc}/xprof/day1_trace

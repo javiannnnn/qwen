@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import Any, Protocol
 
 from data_pipeline.pack import active_cap_for_bucket
@@ -49,6 +50,46 @@ class HFTokenizerAdapter:
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return [int(i) for i in self._tok.encode(text, add_special_tokens=add_special_tokens)]
 
+    def encode_batch(
+        self, texts: list[str], *, add_special_tokens: bool = False, batch_size: int = 512
+    ) -> list[list[int]]:
+        encoded: list[list[int]] = []
+        for start in range(0, len(texts), batch_size):
+            chunk = texts[start : start + batch_size]
+            enc = self._tok(chunk, add_special_tokens=add_special_tokens, return_attention_mask=False)
+            encoded.extend(enc["input_ids"])
+        return encoded
+
+
+def resolve_token_limits(
+    cfg: TokenizationConfig, length_buckets: list[int] | None = None
+) -> tuple[int, int]:
+    """Return (max_length, max_active_cap) derived from tokenization config and buckets."""
+    max_bucket = max(length_buckets) if length_buckets else cfg.max_length
+    max_length = min(cfg.max_length, max_bucket)
+    max_active_cap = active_cap_for_bucket(
+        max_bucket,
+        ratio=cfg.active_cap_ratio,
+        align=cfg.active_cap_align,
+    )
+    return max_length, max_active_cap
+
+
+def classify_tokenized_drop(
+    total_tokens: int,
+    active_tokens: int,
+    max_length: int,
+    max_active_cap: int,
+) -> str | None:
+    """Return drop counter key if token counts violate budget caps, else None."""
+    if total_tokens > max_length:
+        return "dropped_over_max_length"
+    if active_tokens == 0:
+        return "dropped_zero_active_tokens"
+    if active_tokens > max_active_cap:
+        return "dropped_over_active_cap"
+    return None
+
 
 def _format_message_body(msg: Message) -> str:
     parts: list[str] = []
@@ -61,12 +102,29 @@ def _format_message_body(msg: Message) -> str:
             parsed_args: Any = json.loads(tc.arguments) if tc.arguments else {}
         except json.JSONDecodeError:
             parsed_args = tc.arguments
-        payload = json.dumps(
-            {"name": tc.name, "arguments": parsed_args},
-            ensure_ascii=False,
-        )
+        payload = json.dumps({"name": tc.name, "arguments": parsed_args}, ensure_ascii=False)
         parts.append(f"<tool_call>\n{payload}\n</tool_call>")
     return "\n".join(parts)
+
+
+def assemble_chatml_turns(
+    turns: Iterable[tuple[str, list[int], list[int]]],
+    end_ids: list[int],
+) -> tuple[list[int], list[int]]:
+    """Concatenate ChatML (role, header_ids, body_ids) turns with assistant-only loss mask."""
+    input_ids: list[int] = []
+    loss_mask: list[int] = []
+    end_len = len(end_ids)
+    for role, h_ids, b_ids in turns:
+        input_ids.extend(h_ids)
+        input_ids.extend(b_ids)
+        input_ids.extend(end_ids)
+        if role == "assistant":
+            loss_mask.extend([0] * len(h_ids))
+            loss_mask.extend([1] * (len(b_ids) + end_len))
+        else:
+            loss_mask.extend([0] * (len(h_ids) + len(b_ids) + end_len))
+    return input_ids, loss_mask
 
 
 def tokenize_trajectory(
@@ -74,24 +132,15 @@ def tokenize_trajectory(
     tokenizer: TokenizerAdapter,
 ) -> TokenizedTrajectory:
     """Tokenize a canonical trajectory turn-by-turn with assistant-only loss_mask."""
-    input_ids: list[int] = []
-    loss_mask: list[int] = []
-
+    end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+    turns = []
     for msg in traj.messages:
-        header_ids = tokenizer.encode(f"<|im_start|>{msg.role}\n", add_special_tokens=False)
+        h_ids = tokenizer.encode(f"<|im_start|>{msg.role}\n", add_special_tokens=False)
         body = _format_message_body(msg)
-        body_ids = tokenizer.encode(body, add_special_tokens=False) if body else []
-        end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+        b_ids = tokenizer.encode(body, add_special_tokens=False) if body else []
+        turns.append((msg.role, h_ids, b_ids))
 
-        turn_ids = header_ids + body_ids + end_ids
-        input_ids.extend(turn_ids)
-
-        if msg.role == "assistant":
-            loss_mask.extend([0] * len(header_ids))
-            loss_mask.extend([1] * (len(body_ids) + len(end_ids)))
-        else:
-            loss_mask.extend([0] * len(turn_ids))
-
+    input_ids, loss_mask = assemble_chatml_turns(turns, end_ids)
     return TokenizedTrajectory(
         trajectory_id=traj.trajectory_id,
         source=traj.source,
@@ -112,40 +161,30 @@ def tokenize_corpus(
     length_buckets: list[int] | None = None,
 ) -> tuple[list[TokenizedTrajectory], dict[str, Any]]:
     """Tokenize all trajectories and drop sequences violating bucket/active caps."""
-    max_bucket = max(length_buckets) if length_buckets else cfg.max_length
-    max_length = min(cfg.max_length, max_bucket)
-    max_active_cap = active_cap_for_bucket(
-        max_bucket,
-        ratio=cfg.active_cap_ratio,
-        align=cfg.active_cap_align,
-    )
-
+    max_length, max_active_cap = resolve_token_limits(cfg, length_buckets)
+    drops = {
+        "dropped_over_max_length": 0,
+        "dropped_zero_active_tokens": 0,
+        "dropped_over_active_cap": 0,
+    }
     kept: list[TokenizedTrajectory] = []
-    dropped_over_max_length = 0
-    dropped_zero_active_tokens = 0
-    dropped_over_active_cap = 0
 
-    for traj in trajs:
+    for idx, traj in enumerate(trajs):
         tok = tokenize_trajectory(traj, tokenizer)
-        if tok.total_tokens > max_length:
-            dropped_over_max_length += 1
-            continue
-        if tok.active_tokens == 0:
-            dropped_zero_active_tokens += 1
-            continue
-        if tok.active_tokens > max_active_cap:
-            dropped_over_active_cap += 1
+        reason = classify_tokenized_drop(tok.total_tokens, tok.active_tokens, max_length, max_active_cap)
+        if reason is not None:
+            drops[reason] += 1
             continue
         kept.append(tok)
+        if (idx + 1) % 5000 == 0:
+            print(f"[tokenize] processed {idx + 1}/{len(trajs)} kept={len(kept)}", flush=True)
 
     total_tokens_sum = sum(t.total_tokens for t in kept)
     active_tokens_sum = sum(t.active_tokens for t in kept)
     stats: dict[str, Any] = {
         "input_count": len(trajs),
         "output_count": len(kept),
-        "dropped_over_max_length": dropped_over_max_length,
-        "dropped_zero_active_tokens": dropped_zero_active_tokens,
-        "dropped_over_active_cap": dropped_over_active_cap,
+        **drops,
         "max_length": max_length,
         "max_active_cap": max_active_cap,
         "total_tokens": total_tokens_sum,

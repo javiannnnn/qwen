@@ -14,13 +14,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+import yaml
 from pydantic import BaseModel, Field
 
+from data_pipeline._io import DEFAULT_GCP_PROJECT, iter_jsonl, load_dotenv_value
+from data_pipeline.ingest import _parse_tool_calls
 from data_pipeline.schema import (
     CanonicalTrajectory,
     Message,
     StorageConfig,
-    ToolCall,
     canonical_to_table,
     compute_content_hash,
 )
@@ -95,7 +97,7 @@ class DistillConfig(BaseModel):
         default_factory=lambda: StorageConfig(
             backend="gcs",
             uri="gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe",
-            gcp_project="project-a8f3e4a3-d406-4ffd-a01",
+            gcp_project=DEFAULT_GCP_PROJECT,
             shard_max_rows=25,
         )
     )
@@ -104,8 +106,6 @@ class DistillConfig(BaseModel):
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> DistillConfig:
-        import yaml
-
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return cls.model_validate(raw)
 
@@ -268,23 +268,6 @@ def _response_to_trajectory(
                     role = str(turn.get("role", "")).strip().lower()
                     if role not in ("system", "user", "assistant", "tool"):
                         continue
-                    tcs = [
-                        ToolCall(
-                            id=str(tc.get("id") or ""),
-                            name=str((tc.get("function") or tc).get("name") or ""),
-                            arguments=(
-                                (tc.get("function") or tc).get("arguments")
-                                if isinstance((tc.get("function") or tc).get("arguments"), str)
-                                else json.dumps(
-                                    (tc.get("function") or tc).get("arguments") or {},
-                                    ensure_ascii=False,
-                                    sort_keys=True,
-                                )
-                            ),
-                        )
-                        for tc in (turn.get("tool_calls") or [])
-                        if isinstance(tc, dict) and ((tc.get("function") or tc).get("name"))
-                    ]
                     messages.append(
                         Message(
                             role=role,  # type: ignore[arg-type]
@@ -294,7 +277,7 @@ def _response_to_trajectory(
                                 if turn.get("reasoning_content")
                                 else None
                             ),
-                            tool_calls=tcs,
+                            tool_calls=_parse_tool_calls(turn.get("tool_calls")),
                             tool_call_id=(
                                 str(turn["tool_call_id"])
                                 if turn.get("tool_call_id") is not None
@@ -340,30 +323,9 @@ def _response_to_trajectory(
     )
 
 
-def _load_dotenv_value(key: str) -> str:
-    env_file = Path(".env")
-    if not env_file.is_file():
-        return ""
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        k, v = stripped.split("=", 1)
-        if k.strip() == key:
-            return v.strip().strip('"').strip("'")
-    return ""
-
-
 def load_distill_tasks(path: str | Path) -> list[DistillTask]:
     """Load DistillTask items from a JSONL file."""
-    tasks: list[DistillTask] = []
-    with Path(path).open("r", encoding="utf-8") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            tasks.append(DistillTask.model_validate(json.loads(stripped)))
-    return tasks
+    return [DistillTask.model_validate(row) for row in iter_jsonl(path)]
 
 
 def _execute_task_with_retry(
@@ -417,6 +379,66 @@ def _execute_task_with_retry(
     raise last_exc
 
 
+def _run_distill_dry_run(
+    cfg: DistillConfig,
+    tasks: list[DistillTask],
+    ledger_path: str,
+    holidays: set[str],
+    *,
+    store: ShardStore | None,
+    api_key: str | None,
+    now_fn: Callable[[], datetime],
+) -> dict[str, Any]:
+    now_utc = now_fn()
+    peak_now, next_off_peak = is_peak_hour(
+        now_utc,
+        buffer_minutes=cfg.schedule.buffer_minutes,
+        cn_holidays_iso=holidays,
+    )
+    gcs_adc_ready = True
+    ledger = BudgetLedger()
+    output_uri = cfg.storage.uri
+    try:
+        active_store = store if store is not None else build_shard_store(cfg.storage)
+        output_uri = active_store.root_uri
+        if active_store.exists(ledger_path):
+            ledger = BudgetLedger.model_validate(active_store.read_json(ledger_path))
+    except (RuntimeError, ImportError, ValueError):
+        gcs_adc_ready = False
+
+    completed_set = set(ledger.completed_task_ids)
+    pending_count = sum(1 for t in tasks if t.task_id not in completed_set)
+    api_key_ready = bool(
+        api_key
+        or os.environ.get(cfg.api_key_env, "")
+        or (load_dotenv_value(cfg.api_key_env) or "")
+    )
+    est_cost_per_task = 0.048 if cfg.thinking_enabled else 0.014
+    return {
+        "dry_run": True,
+        "run_id": cfg.run_id,
+        "model": cfg.model,
+        "output_uri": output_uri,
+        "gcs_adc_ready": gcs_adc_ready,
+        "api_key_ready": api_key_ready,
+        "concurrency": cfg.concurrency,
+        "shard_max_rows": cfg.storage.shard_max_rows,
+        "now_cst": now_utc.astimezone(BEIJING_TZ).isoformat(),
+        "is_peak_hour": peak_now,
+        "next_off_peak_cst": (
+            next_off_peak.astimezone(BEIJING_TZ).isoformat() if next_off_peak else None
+        ),
+        "total_tasks": len(tasks),
+        "already_completed": len(completed_set),
+        "pending_tasks": pending_count,
+        "spent_rmb": ledger.total_cost_rmb,
+        "remaining_budget_rmb": round(
+            max(0.0, cfg.budget.max_budget_rmb - ledger.total_cost_rmb), 4
+        ),
+        "estimated_pending_cost_rmb": round(pending_count * est_cost_per_task, 4),
+    }
+
+
 def run_distillation(
     cfg: DistillConfig,
     *,
@@ -434,58 +456,12 @@ def run_distillation(
 
     ledger_path = f"distill/{cfg.run_id}/budget_ledger.json"
     raw_prefix = f"distill/{cfg.run_id}/raw"
-
     holidays = set(cfg.schedule.cn_holidays_iso)
-    now_utc = now_fn()
-    peak_now, next_off_peak = is_peak_hour(
-        now_utc,
-        buffer_minutes=cfg.schedule.buffer_minutes,
-        cn_holidays_iso=holidays,
-    )
 
     if dry_run:
-        gcs_adc_ready = True
-        ledger = BudgetLedger()
-        output_uri = cfg.storage.uri
-        try:
-            active_store = store if store is not None else build_shard_store(cfg.storage)
-            output_uri = active_store.root_uri
-            if active_store.exists(ledger_path):
-                ledger = BudgetLedger.model_validate(active_store.read_json(ledger_path))
-        except RuntimeError:
-            gcs_adc_ready = False
-
-        completed_set = set(ledger.completed_task_ids)
-        pending_tasks = [t for t in tasks if t.task_id not in completed_set]
-        api_key_ready = bool(
-            api_key
-            or os.environ.get(cfg.api_key_env, "")
-            or _load_dotenv_value(cfg.api_key_env)
+        return _run_distill_dry_run(
+            cfg, tasks, ledger_path, holidays, store=store, api_key=api_key, now_fn=now_fn
         )
-        est_cost_per_task = 0.048 if cfg.thinking_enabled else 0.014
-        return {
-            "dry_run": True,
-            "run_id": cfg.run_id,
-            "model": cfg.model,
-            "output_uri": output_uri,
-            "gcs_adc_ready": gcs_adc_ready,
-            "api_key_ready": api_key_ready,
-            "concurrency": cfg.concurrency,
-            "shard_max_rows": cfg.storage.shard_max_rows,
-            "now_cst": now_utc.astimezone(BEIJING_TZ).isoformat(),
-            "is_peak_hour": peak_now,
-            "next_off_peak_cst": (
-                next_off_peak.astimezone(BEIJING_TZ).isoformat() if next_off_peak else None
-            ),
-            "total_tasks": len(tasks),
-            "already_completed": len(completed_set),
-            "pending_tasks": len(pending_tasks),
-            "spent_rmb": ledger.total_cost_rmb,
-            "remaining_budget_rmb": round(
-                max(0.0, cfg.budget.max_budget_rmb - ledger.total_cost_rmb), 4
-            ),
-            "estimated_pending_cost_rmb": round(len(pending_tasks) * est_cost_per_task, 4),
-        }
 
     active_store = store if store is not None else build_shard_store(cfg.storage)
     ledger = (
@@ -499,7 +475,7 @@ def run_distillation(
     resolved_key = (
         api_key
         or os.environ.get(cfg.api_key_env, "")
-        or _load_dotenv_value(cfg.api_key_env)
+        or (load_dotenv_value(cfg.api_key_env) or "")
     )
     if not resolved_key and http_client is None:
         raise RuntimeError(

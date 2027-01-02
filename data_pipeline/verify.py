@@ -6,11 +6,11 @@ import json
 import os
 import re
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import httpx
 
+from data_pipeline._io import count_repeated_tool_calls, load_dotenv_value
 from data_pipeline.schema import (
     CanonicalTrajectory,
     EscalationJudgeConfig,
@@ -23,7 +23,7 @@ from data_pipeline.schema import (
     table_to_verdicts,
     verdicts_to_table,
 )
-from data_pipeline.storage import ShardStore
+from data_pipeline.storage import ShardStore, write_sharded_tables
 
 FAILURE_MODE_OPTIONS: tuple[FailureMode, ...] = (
     "clean_solve",
@@ -50,20 +50,6 @@ _TEST_MARKER_RE = re.compile(
 )
 
 
-def _load_dotenv_value(key: str) -> str:
-    env_file = Path(".env")
-    if not env_file.is_file():
-        return ""
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        k, v = stripped.split("=", 1)
-        if k.strip() == key:
-            return v.strip().strip('"').strip("'")
-    return ""
-
-
 def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -87,7 +73,6 @@ def build_digest(
             break
 
     tool_sequence: list[str] = []
-    call_counts: dict[tuple[str, str], int] = {}
     diff_candidates: list[str] = []
     test_candidates: list[str] = []
     assistant_snippets: list[str] = []
@@ -96,14 +81,12 @@ def build_digest(
         if msg.role == "assistant":
             for tc in msg.tool_calls:
                 tool_sequence.append(tc.name)
-                key = (tc.name, tc.arguments.strip())
-                call_counts[key] = call_counts.get(key, 0) + 1
                 if _DIFF_MARKER_RE.search(tc.arguments):
                     diff_candidates.append(tc.arguments)
             snippet_parts = [p for p in (msg.reasoning_content or "", msg.content) if p.strip()]
             if snippet_parts:
-                assistant_snippets.append("\n".join(snippet_parts))
                 combined = "\n".join(snippet_parts)
+                assistant_snippets.append(combined)
                 if _DIFF_MARKER_RE.search(combined):
                     diff_candidates.append(combined)
         elif msg.role == "tool":
@@ -112,7 +95,7 @@ def build_digest(
             if _TEST_MARKER_RE.search(msg.content):
                 test_candidates.append(msg.content)
 
-    repeated_command_count = sum(c - 1 for c in call_counts.values() if c > 1)
+    repeated_command_count = sum(c - 1 for c in count_repeated_tool_calls(traj.messages).values() if c > 1)
     final_diff = diff_candidates[-1] if diff_candidates else ""
     last_test_output = test_candidates[-1] if test_candidates else ""
 
@@ -265,7 +248,7 @@ class GeminiDecisionVerifier:
         self._api_key = (
             api_key
             or os.environ.get(cfg.api_key_env, "")
-            or _load_dotenv_value(cfg.api_key_env)
+            or (load_dotenv_value(cfg.api_key_env) or "")
         )
         if cfg.auth_mode == "adc":
             if self._token_provider is None and http_client is None:
@@ -392,7 +375,7 @@ class OpenAICompatibleJudge:
         self._api_key = (
             api_key
             or os.environ.get(cfg.api_key_env, "")
-            or _load_dotenv_value(cfg.api_key_env)
+            or (load_dotenv_value(cfg.api_key_env) or "")
         )
         if not self._api_key and http_client is None:
             raise RuntimeError(
@@ -618,18 +601,12 @@ def verify_corpus(
         if verdict.final_decision == "accept":
             accepted.append(traj)
 
-    for shard_idx, start in enumerate(range(0, max(1, len(ordered_verdicts)), shard_max_rows)):
-        chunk = ordered_verdicts[start : start + shard_max_rows]
-        store.write_shard("verify/verdicts", shard_idx, verdicts_to_table(chunk))
-
-    for shard_idx, start in enumerate(range(0, max(1, len(accepted)), shard_max_rows)):
-        chunk = accepted[start : start + shard_max_rows]
-        store.write_shard("verify/accepted", shard_idx, canonical_to_table(chunk))
-
+    write_sharded_tables(store, "verify/verdicts", ordered_verdicts, verdicts_to_table, shard_max_rows)
+    write_sharded_tables(store, "verify/accepted", accepted, canonical_to_table, shard_max_rows)
     if escalated_trajs:
-        for shard_idx, start in enumerate(range(0, len(escalated_trajs), shard_max_rows)):
-            chunk = escalated_trajs[start : start + shard_max_rows]
-            store.write_shard("verify/escalated", shard_idx, canonical_to_table(chunk))
+        write_sharded_tables(store, "verify/escalated", escalated_trajs, canonical_to_table, shard_max_rows)
+    else:
+        store.clear_shards("verify/escalated")
 
     stats: dict[str, Any] = {
         "input_count": len(trajs),

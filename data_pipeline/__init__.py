@@ -1,5 +1,3 @@
-"""Typed, idempotent data pipeline for MiMo-V2.6-Distill-Qwen-9B SFT."""
-
 from data_pipeline.schema import (
     CanonicalTrajectory,
     CleaningConfig,
@@ -12,7 +10,7 @@ from data_pipeline.schema import (
     SourceSpec,
     TokenizationConfig,
     TokenizedTrajectory,
-    ToolCall,
+    ToolCall
 )
 
 __all__ = [
@@ -27,5 +25,5 @@ __all__ = [
     "SourceSpec",
     "TokenizationConfig",
     "TokenizedTrajectory",
-    "ToolCall",
+    "ToolCall"
 ]

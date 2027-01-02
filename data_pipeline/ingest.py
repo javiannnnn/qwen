@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
-import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 
+from data_pipeline._io import (
+    ensure_dotenv_env,
+    iter_jsonl,
+    retry_io,
+    trajectory_char_length,
+)
 from data_pipeline.schema import (
     CanonicalTrajectory,
     Message,
@@ -21,7 +27,15 @@ from data_pipeline.schema import (
     compute_content_hash,
     table_to_canonical,
 )
-from data_pipeline.storage import LocalShardStore, ShardStore, parse_gcs_uri
+from data_pipeline.storage import GcsShardStore, LocalShardStore, ShardStore, parse_gcs_uri
+
+_INSTANCE_SUFFIX_RE = re.compile(r"-\d+$")
+
+
+def _repo_from_instance(instance_str: str | None) -> str | None:
+    if instance_str and "__" in instance_str:
+        return _INSTANCE_SUFFIX_RE.sub("", instance_str).replace("__", "/")
+    return None
 
 ROLE_ALIASES: dict[str, Role] = {
     "system": "system",
@@ -218,9 +232,7 @@ def _adapt_openhands_sft(row: dict[str, Any], spec: SourceSpec) -> CanonicalTraj
         return None
     instance_id = row.get("instance_id")
     instance_str = str(instance_id) if instance_id is not None else None
-    repo = row.get("repo")
-    if not repo and instance_str and "__" in instance_str:
-        repo = re.sub(r"-\d+$", "", instance_str).replace("__", "/")
+    repo = row.get("repo") or _repo_from_instance(instance_str)
     resolved_raw = row.get("resolved")
     resolved = bool(resolved_raw) if resolved_raw is not None else True
     traj_id = row.get("trajectory_id") or row.get("id")
@@ -255,9 +267,7 @@ def _adapt_nebius_swe_agent(row: dict[str, Any], spec: SourceSpec) -> CanonicalT
         messages.append(Message(role=role, content=content))
     instance_id = row.get("instance_id")
     instance_str = str(instance_id) if instance_id is not None else None
-    repo: str | None = None
-    if instance_str and "__" in instance_str:
-        repo = re.sub(r"-\d+$", "", instance_str).replace("__", "/")
+    repo = _repo_from_instance(instance_str)
     target = row.get("target")
     resolved = bool(target) if target is not None else None
     traj_id = row.get("trajectory_id") or row.get("traj_id")
@@ -276,20 +286,8 @@ def _adapt_nebius_swe_agent(row: dict[str, Any], spec: SourceSpec) -> CanonicalT
 
 
 def _adapt_local(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
-    messages: list[Message] | None = None
-    if "messages" in row and row["messages"] is not None:
-        messages = _parse_openai_messages(row["messages"])
-    elif "conversations" in row and isinstance(row["conversations"], list) and row["conversations"]:
-        parsed: list[Message] = []
-        for turn in row["conversations"]:
-            if not isinstance(turn, dict):
-                return None
-            role = _normalize_role(turn.get("from") or turn.get("role"))
-            if role is None:
-                return None
-            content = _coerce_content(turn.get("value") if "value" in turn else turn.get("content"))
-            parsed.append(Message(role=role, content=content))
-        messages = parsed
+    raw_seq = row["messages"] if row.get("messages") is not None else row.get("conversations")
+    messages = _parse_openai_messages(raw_seq)
     if not messages:
         return None
     instance_id = row.get("instance_id")
@@ -327,9 +325,7 @@ def _adapt_deepseek_v4_1_flash(row: dict[str, Any], spec: SourceSpec) -> Canonic
 
     instance_id = row.get("instance_id")
     instance_str = str(instance_id) if instance_id is not None else None
-    repo = row.get("repo")
-    if not repo and instance_str and "__" in instance_str:
-        repo = re.sub(r"-\d+$", "", instance_str).replace("__", "/")
+    repo = row.get("repo") or _repo_from_instance(instance_str)
 
     resolved_raw = row.get("resolved")
     if resolved_raw is None and "passed" in row:
@@ -359,65 +355,235 @@ def _adapt_deepseek_v4_1_flash(row: dict[str, Any], spec: SourceSpec) -> Canonic
     )
 
 
+def _adapt_canonical_parquet(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
+    """Pass through already-canonical CanonicalTrajectory Parquet rows."""
+    raw_msgs = row.get("messages_json")
+    if not isinstance(raw_msgs, str) or not raw_msgs:
+        return None
+    try:
+        parsed = json.loads(raw_msgs)
+        messages = [Message.model_validate(m) for m in parsed]
+    except Exception:
+        return None
+    if not messages:
+        return None
+    return CanonicalTrajectory(
+        trajectory_id=str(row.get("trajectory_id") or f"{spec.name}:{compute_content_hash(messages)[:12]}"),
+        source=str(row.get("source") or spec.name),
+        domain=str(row.get("domain") or spec.domain),
+        repo=str(row["repo"]) if row.get("repo") is not None else None,
+        instance_id=str(row["instance_id"]) if row.get("instance_id") is not None else None,
+        messages=messages,
+        resolved=bool(row["resolved"]) if row.get("resolved") is not None else None,
+        content_hash=str(row.get("content_hash") or compute_content_hash(messages)),
+        metadata_json=str(row.get("metadata_json") or "{}"),
+    )
+
+
+def _adapt_openhands_trajectory(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
+    """Normalize OpenHands/R2E-Gym/DrKernel/Terminal/DevOps multi-turn trajectories."""
+    raw_seq = (
+        row.get("messages")
+        if row.get("messages") is not None
+        else (
+            row.get("trajectory")
+            if row.get("trajectory") is not None
+            else row.get("conversations")
+        )
+    )
+    messages = _parse_openai_messages(raw_seq)
+    if not messages:
+        return None
+    instance_id = row.get("instance_id") or row.get("uuid")
+    instance_str = str(instance_id) if instance_id is not None else None
+    repo = row.get("repo") or row.get("repo_name") or _repo_from_instance(instance_str)
+    resolved_raw = row.get("resolved")
+    resolved = bool(resolved_raw) if resolved_raw is not None else None
+    traj_id = row.get("trajectory_id") or row.get("traj_id") or row.get("id") or row.get("uuid")
+    return _build_trajectory(
+        spec,
+        messages,
+        trajectory_id=str(traj_id) if traj_id is not None else None,
+        repo=str(repo) if repo is not None else None,
+        instance_id=instance_str,
+        resolved=resolved,
+        metadata={
+            "exit_status": row.get("exit_status"),
+            "final_speedup": row.get("final_speedup"),
+        },
+    )
+
+
+def _adapt_kernelbook(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
+    """Convert GPUMODE/KernelBook PyTorch-to-Triton pairs into Systems ML SFT trajectories."""
+    py_code = str(row.get("python_code") or "").strip()
+    triton_code = str(row.get("triton_code") or "").strip()
+    if not py_code or not triton_code:
+        return None
+    entry_point = str(row.get("entry_point") or row.get("module_name") or "Model")
+    repo = str(row.get("repo_name") or "").strip() or None
+    messages = [
+        Message(
+            role="system",
+            content="You are an expert GPU systems ML engineer specializing in PyTorch and Triton kernels.",
+        ),
+        Message(
+            role="user",
+            content=(
+                f"Write a high-performance Triton kernel implementation equivalent to the PyTorch module "
+                f"`{entry_point}` below:\n\n```python\n{py_code}\n```"
+            ),
+        ),
+        Message(
+            role="assistant",
+            content=f"Here is the optimized Triton implementation for `{entry_point}`:\n\n```python\n{triton_code}\n```",
+        ),
+    ]
+    return _build_trajectory(
+        spec,
+        messages,
+        trajectory_id=str(row.get("uuid") or "") or None,
+        repo=repo,
+        instance_id=str(row.get("uuid") or "") or None,
+        resolved=True,
+        metadata={"entry_point": entry_point, "synthetic": row.get("synthetic")},
+    )
+
+
+def _adapt_prompt_completion(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
+    """Convert prompt/completion pairs (e.g. triton-sft-dataset-6k-v2) into canonical trajectories."""
+    prompt = str(row.get("prompt") or "").strip()
+    completion = str(row.get("completion") or "").strip()
+    if not prompt or not completion:
+        return None
+    messages = [
+        Message(
+            role="system",
+            content="You are an expert GPU systems ML engineer specializing in Triton and CUDA.",
+        ),
+        Message(role="user", content=prompt),
+        Message(role="assistant", content=completion),
+    ]
+    row_id = row.get("id")
+    return _build_trajectory(
+        spec,
+        messages,
+        trajectory_id=str(row_id) if row_id is not None else None,
+        repo=str(row.get("operation") or "") or None,
+        instance_id=str(row_id) if row_id is not None else None,
+        resolved=True,
+        metadata={"operation": row.get("operation"), "type": row.get("type")},
+    )
+
+
+def _adapt_k8s_crashloop(row: dict[str, Any], spec: SourceSpec) -> CanonicalTrajectory | None:
+    """Convert rmems/k8s-crashloop-trajectories into canonical multi-turn trajectories."""
+    goal = str(row.get("goal") or "").strip()
+    steps = row.get("steps")
+    if not goal or not isinstance(steps, list) or not steps:
+        return None
+    reward = row.get("reward") if isinstance(row.get("reward"), dict) else {}
+    resolved = bool(reward.get("success")) if "success" in reward else None
+
+    messages: list[Message] = [
+        Message(
+            role="system",
+            content="You are an expert Kubernetes and cloud infrastructure SRE debugging cluster incidents.",
+        ),
+        Message(role="user", content=goal),
+    ]
+    for idx, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            continue
+        thought_parts = [
+            str(step.get("decision_basis") or "").strip(),
+            str(step.get("reflection") or "").strip(),
+        ]
+        thought = "\n".join(p for p in thought_parts if p) or None
+        tc_raw = step.get("tool_call")
+        tool_calls: list[ToolCall] = []
+        call_id = f"k8s_call_{idx}"
+        if isinstance(tc_raw, dict) and tc_raw.get("name"):
+            raw_args = tc_raw.get("args", tc_raw.get("arguments", {}))
+            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False, sort_keys=True)
+            tool_calls.append(ToolCall(id=call_id, name=str(tc_raw["name"]), arguments=args_str))
+        messages.append(
+            Message(
+                role="assistant",
+                content="",
+                reasoning_content=thought,
+                tool_calls=tool_calls,
+            )
+        )
+        obs = str(step.get("observation") or "").strip()
+        if obs:
+            messages.append(
+                Message(
+                    role="tool",
+                    content=obs,
+                    tool_call_id=call_id if tool_calls else None,
+                    name=tool_calls[0].name if tool_calls else "bash",
+                )
+            )
+    outcome = str(row.get("outcome") or "").strip()
+    if outcome:
+        messages.append(Message(role="assistant", content=outcome))
+    traj_id = str(row.get("id") or "") or None
+    return _build_trajectory(
+        spec,
+        messages,
+        trajectory_id=traj_id,
+        repo="k8s/crashloop",
+        instance_id=traj_id,
+        resolved=resolved,
+        metadata={"reward": reward},
+    )
+
+
 SOURCE_ADAPTERS: dict[str, Callable[[dict[str, Any], SourceSpec], CanonicalTrajectory | None]] = {
     "swe_smith": _adapt_swe_smith,
     "openhands_sft": _adapt_openhands_sft,
+    "openhands_trajectory": _adapt_openhands_trajectory,
     "nebius_swe_agent": _adapt_nebius_swe_agent,
     "deepseek_v4_1_flash": _adapt_deepseek_v4_1_flash,
+    "canonical_parquet": _adapt_canonical_parquet,
+    "kernelbook": _adapt_kernelbook,
+    "prompt_completion": _adapt_prompt_completion,
+    "k8s_crashloop": _adapt_k8s_crashloop,
     "local_jsonl": _adapt_local,
     "local_parquet": _adapt_local,
 }
 
 
 def _iter_hf_streaming(spec: SourceSpec, max_retries: int = 5) -> Iterable[dict[str, Any]]:
+    ensure_dotenv_env("HF_TOKEN")
     from datasets import load_dataset
 
-    last_err: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            ds = load_dataset(spec.repo_or_path, split=spec.split, streaming=True)
-            for row in ds:
-                yield dict(row)
-            return
-        except (OSError, ConnectionError, TimeoutError) as exc:
-            last_err = exc
-            if attempt + 1 < max_retries:
-                time.sleep(1.0 * (2**attempt))
-    assert last_err is not None
-    raise last_err
+    ds = retry_io(
+        lambda: load_dataset(
+            spec.repo_or_path,
+            name=spec.config_name,
+            split=spec.split,
+            streaming=True,
+        ),
+        max_retries=max_retries,
+    )
+    for row in ds:
+        yield dict(row)
 
 
 def _iter_local_jsonl(path: Path) -> Iterable[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                yield {"__malformed__": True}
-                continue
-            if isinstance(obj, dict):
-                yield obj
-            else:
-                yield {"__malformed__": True}
+    yield from iter_jsonl(path, allow_malformed=True)
 
 
 def _iter_gcs_rows(uri: str) -> Iterable[dict[str, Any]]:
-    import io
-
-    from google.cloud import storage
-
     bucket_name, prefix = parse_gcs_uri(uri)
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
+    client = GcsShardStore._build_client(None)
     for blob in client.list_blobs(bucket_name, prefix=prefix):
         name = str(blob.name)
         if name.endswith(".parquet"):
             table = pq.read_table(io.BytesIO(blob.download_as_bytes()))
-            for row in table.to_pylist():
-                yield row
+            yield from table.to_pylist()
         elif name.endswith(".jsonl"):
             for line in blob.download_as_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
@@ -436,32 +602,29 @@ def _iter_source_rows(spec: SourceSpec) -> Iterable[dict[str, Any]]:
         yield from _iter_gcs_rows(spec.repo_or_path)
         return
     path = Path(spec.repo_or_path)
-    if spec.adapter == "local_jsonl" or (path.is_file() and path.suffix == ".jsonl"):
-        yield from _iter_local_jsonl(path)
-        return
-    if spec.adapter == "local_parquet" or (path.is_file() and path.suffix == ".parquet"):
-        table = pq.read_table(path)
-        for row in table.to_pylist():
-            yield row
-        return
     if path.is_dir():
         for file_path in sorted(path.iterdir()):
             if file_path.suffix == ".jsonl":
                 yield from _iter_local_jsonl(file_path)
             elif file_path.suffix == ".parquet":
-                for row in pq.read_table(file_path).to_pylist():
-                    yield row
+                yield from pq.read_table(file_path).to_pylist()
+        return
+    if spec.adapter == "local_jsonl" or (path.is_file() and path.suffix == ".jsonl"):
+        yield from _iter_local_jsonl(path)
+        return
+    if spec.adapter == "local_parquet" or (path.is_file() and path.suffix == ".parquet"):
+        yield from pq.read_table(path).to_pylist()
         return
     yield from _iter_hf_streaming(spec)
 
 
-def _estimate_traj_bytes(traj: CanonicalTrajectory) -> int:
-    return sum(
-        len(m.content)
-        + len(m.reasoning_content or "")
-        + sum(len(tc.name) + len(tc.arguments) for tc in m.tool_calls)
-        for m in traj.messages
-    )
+def _matches_keywords(messages: list[Message], keywords_lower: list[str]) -> bool:
+    for msg in messages:
+        content_l = msg.content.lower() if msg.content else ""
+        reasoning_l = msg.reasoning_content.lower() if msg.reasoning_content else ""
+        if any(kw in content_l or kw in reasoning_l for kw in keywords_lower):
+            return True
+    return False
 
 
 def ingest_source(
@@ -489,6 +652,7 @@ def ingest_source(
         stats["cached"] = True
         return trajs, stats
 
+    store.clear_shards(prefix)
     adapter = SOURCE_ADAPTERS[spec.adapter]
     effective_max = max_samples_override if max_samples_override is not None else spec.max_samples
 
@@ -509,8 +673,13 @@ def ingest_source(
         shard_buf = []
         shard_bytes = 0
 
+    keywords_lower = [kw.lower() for kw in spec.keyword_filter if kw.strip()]
+    dropped_keyword = 0
+
     for row in _iter_source_rows(spec):
         seen_rows += 1
+        if spec.max_scan_rows is not None and seen_rows > spec.max_scan_rows:
+            break
         if row.get("__malformed__"):
             dropped_malformed += 1
             continue
@@ -521,9 +690,12 @@ def ingest_source(
         if spec.only_resolved and traj.resolved is False:
             dropped_unresolved += 1
             continue
+        if keywords_lower and not _matches_keywords(traj.messages, keywords_lower):
+            dropped_keyword += 1
+            continue
         kept.append(traj)
         shard_buf.append(traj)
-        shard_bytes += _estimate_traj_bytes(traj)
+        shard_bytes += trajectory_char_length(traj.messages)
         if len(shard_buf) >= shard_max_rows or shard_bytes >= shard_max_bytes:
             _flush_shard()
         if effective_max is not None and len(kept) >= effective_max:
@@ -544,6 +716,7 @@ def ingest_source(
         "num_shards": shard_idx,
         "dropped_malformed": dropped_malformed,
         "dropped_unresolved": dropped_unresolved,
+        "dropped_keyword": dropped_keyword,
         "cached": False,
     }
     store.write_json(success_path, stats)

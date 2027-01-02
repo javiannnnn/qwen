@@ -5,14 +5,16 @@ from __future__ import annotations
 import io
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from data_pipeline.schema import StorageConfig, write_json_atomic, write_parquet_atomic
+
+T = TypeVar("T")
 
 
 def parse_gcs_uri(uri: str) -> tuple[str, str]:
@@ -44,6 +46,8 @@ class ShardStore(Protocol):
     def exists(self, rel_path: str) -> bool: ...
 
     def list_shards(self, prefix: str) -> list[str]: ...
+
+    def clear_shards(self, prefix: str) -> int: ...
 
     def write_shard(self, prefix: str, shard_idx: int, table: pa.Table) -> str: ...
 
@@ -82,6 +86,15 @@ class LocalShardStore:
         clean_prefix = prefix.strip("/")
         names = sorted(p.name for p in directory.glob("shard-*.parquet") if p.is_file())
         return [f"{clean_prefix}/{name}" if clean_prefix else name for name in names]
+
+    def clear_shards(self, prefix: str) -> int:
+        removed = 0
+        for rel_path in self.list_shards(prefix):
+            path = self._resolve(rel_path)
+            if path.exists():
+                path.unlink()
+                removed += 1
+        return removed
 
     def write_shard(self, prefix: str, shard_idx: int, table: pa.Table) -> str:
         clean_prefix = prefix.strip("/")
@@ -171,6 +184,13 @@ class GcsShardStore:
                 matched.append(rel)
         return sorted(matched)
 
+    def clear_shards(self, prefix: str) -> int:
+        removed = 0
+        for rel_path in self.list_shards(prefix):
+            self._bucket.blob(self._blob_name(rel_path)).delete()
+            removed += 1
+        return removed
+
     def write_shard(self, prefix: str, shard_idx: int, table: pa.Table) -> str:
         clean_prefix = prefix.strip("/")
         rel_path = f"{clean_prefix}/{shard_filename(shard_idx)}" if clean_prefix else shard_filename(shard_idx)
@@ -196,6 +216,26 @@ class GcsShardStore:
         payload = json.dumps(data, indent=2, sort_keys=True)
         blob.upload_from_string(payload, content_type="application/json")
         return self.uri_for(rel_path)
+
+
+def write_sharded_tables(
+    store: ShardStore,
+    prefix: str,
+    items: Sequence[T],
+    to_table: Callable[[list[T]], pa.Table],
+    shard_max_rows: int,
+) -> int:
+    """Clear prior shards under prefix and write items in bounded Parquet shards."""
+    store.clear_shards(prefix)
+    if not items:
+        store.write_shard(prefix, 0, to_table([]))
+        return 1
+    num_shards = 0
+    for start in range(0, len(items), shard_max_rows):
+        chunk = list(items[start : start + shard_max_rows])
+        store.write_shard(prefix, num_shards, to_table(chunk))
+        num_shards += 1
+    return num_shards
 
 
 def build_shard_store(

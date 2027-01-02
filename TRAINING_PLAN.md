@@ -1,6 +1,6 @@
 # MiMo-V2.6-Distill-Qwen-9B Post-Training Plan
 
-Goal: Post-train `MiMo-V2.6-Distill-Qwen-9B` on Google TPU Research Cloud (TRC) to improve software engineering, systems ML engineering, and Google Cloud CLI (`gcloud`) skills, then run the final model locally on an AMD Radeon RX 6800 XT (16 GB VRAM) at 262k context within S$385 (~$296 USD) of GCP credits and a lean API budget.
+Goal: Post-train `MiMo-V2.6-Distill-Qwen-9B` on Google TPU Research Cloud (TRC) using 2 GCP compute accounts (with a shared GCS bucket owned by `javian67676767@gmail.com`) to improve software engineering, systems ML engineering, and Google Cloud CLI (`gcloud`) skills, then run the final model locally on an AMD Radeon RX 6800 XT (16 GB VRAM) at 262k context within S$385 (~$296 USD) of GCP credits and a lean API budget.
 
 ---
 
@@ -85,7 +85,7 @@ Blind multi-turn DeepSeek rollouts waste money (~65% fail, ~200k cumulative inpu
 
 ## 4. Six-stage data pipeline and quality checks
 
-All stages read and write versioned Parquet files in a single regional GCS bucket (`gs://<bucket>/`).
+All stages read and write versioned Parquet files in a single shared regional GCS bucket (`gs://<bucket>/`) owned by **`javian67676767@gmail.com`**. Both TPU compute accounts read datasets and write run checkpoints to this bucket via cross-project IAM.
 
 1. **Ingestion and schema unification.** Map every record into `{task_id, domain, repo_id, messages, execution_passed, token_count}` formatted strictly in MiMo's role, thinking, and tool-call schema.
 2. **Decontamination.** Lock held-out evals first (150-task `SWE-bench Verified` slice, `Terminal-Bench` slice, `KernelBench`/`MLE-bench`, and 150 hand-checked `gcloud` + Systems ML tasks). Drop any training item sharing a repo commit or 13-gram Jaccard overlap > 0.5 with evals.
@@ -122,9 +122,12 @@ Full drop-in TPU flags and slice profiles live in [configs/high_perf_training_co
 ### Stage B: Group Sequence Policy Optimization (GSPO)
 1. **Active-Frontier + Cooldown task curriculum:** Warm-start a task frontier queue from Week-3 RFT pass/fail outcomes so `95%` of rollouts target tasks with active reward variance (`0 < passes < k`). Demote `0/8` and `8/8` tasks to a cooldown pool re-probed at `5%` (`G_probe = 2`) to promote newly learnable tasks. Dynamically fill every step to 32 non-zero-variance groups, cutting zero-variance rollout waste from `42.4%` to `6.3%` (`1.61x` useful gradient groups per rollout).
 2. Generate `G` live sandbox rollouts per task (`G = 8` on 8-chip slice, `G = 16` on pod) using `DP=8, TP=1` INT8 `vLLM-TPU` on `v6e-8` (`DP=4, TP=2` on `v5e-8`) with FP8 KV cache and hybrid prefix caching. Log rollout token log-probs directly for `pi_old` to prevent INT8/BF16 policy mismatch.
-3. Grade strictly: `1.0` for passing tests / compiler + math check / mock `gcloud` check, `0.0` for failure, `-0.1` only for malformed tool JSON.
+3. **Tiered deterministic grading + targeted negative reinforcement (pass-gated, zero LLM judge):**
+   - **Pass-gated quality bonuses (only unlocked when deterministic checks pass):** `1.0` base pass (unit tests pass, Systems ML compiler + math check passes, or mock `gcloud` state check passes), `+0.05` for a clean/minimal diff (no leftover debug files or stray edits), and `+0.05` to `+0.15` for verified Systems ML runtime/memory speedup over baseline.
+   - **Honest failure:** `0.0` (ran cleanly, valid format, no cheating).
+   - **Deterministic negative penalties (`< 0.0`):** `-0.15` for malformed tool-call JSON or broken `<think>` framing; `-0.15` for thrashing loops (3+ identical consecutive failing commands with no edit in between, or hitting turn cap with zero edits); smooth DAPO soft overlong penalty (`0.0` down to `-0.20`) when approaching max token budget without finishing; and **`-0.50` hard override** for test tampering (`git diff` touching locked test files or deleted assertions — overrides `1.0` even if `pytest` exits `0`).
 4. **Prefix-DAG Shared-State GSPO trainer:** Paired with turn-`k` OverlayFS forking, run the shared prompt and exploration prefix once (`batch = 1`), checkpointing the `49.12 MiB` 24-layer GDN state and 8-layer prefix KV cache, then evaluate all `G` suffixes in parallel with exact gradient aggregation back into the prefix (`2.58x` to `3.47x` lower trainer FLOPs at `70%` to `80%` shared prefix).
-5. **Reference-free GSPO (`kl_coef = 0.0`) with asymmetric clipping:** Skip allocating a frozen 9B reference model (saves `17.9 GiB` HBM and `+25%` forward compute) and use DAPO asymmetric clipping (`clip_low = 0.20, clip_high = 0.28`) with length-normalized sequence importance ratio (masking tool/terminal outputs from both policy log-probs and sequence length `|y_i|`):
+5. **Reference-free GSPO (`kl_coef = 0.0`) with asymmetric clipping and safeguarded advantages:** Skip allocating a frozen 9B reference model (saves `17.9 GiB` HBM and `+25%` forward compute) and use DAPO asymmetric clipping (`clip_low = 0.20, clip_high = 0.28`) with length-normalized sequence importance ratio (masking tool/terminal outputs from both policy log-probs and sequence length `|y_i|`). To prevent negative penalties or small bonuses from amplifying failed rollouts, clamp `A_i <= 0.0` whenever `r_i <= 0.0` and apply a group standard-deviation floor (`std_floor = 0.25`):
 
 $$s_i(\theta) = \left( \frac{\pi_\theta(y_i \mid x)}{\pi_{\theta_{\text{old}}}(y_i \mid x)} \right)^{\frac{1}{|y_i|}}$$
 
@@ -179,6 +182,37 @@ All 8-chip slices (`v6e-8`, `v5e-8`) use a **`2x4` non-wraparound 2D mesh** (wra
 
 **Stack:** JAX + MaxText (`qwen3_5.py` with `use_tokamax_gdn`) + Tunix (native GSPO) + `vLLM-TPU` (`tpu-inference`), with `EasyDeL` as backup. **Caveat:** TPUs cannot execute NVIDIA CUDA/Triton kernels; keep CUDA/Triton in SFT and run Systems ML RL verification on PyTorch/JAX distributed logic, XLA/Pallas-TPU kernels, and profiling scripts.
 
+### Multi-account GCP & shared GCS layout
+
+The project separates **storage** (1 GCP account) from **TPU compute** (2 GCP accounts):
+
+| Role | Account / Project | Responsibility |
+| :--- | :--- | :--- |
+| Storage & registry | `javian67676767@gmail.com` | Owns `gs://<bucket>/` (datasets, XLA cache, checkpoints, eval reports, logs), Artifact Registry, and the S$385 credit pool |
+| TPU Compute Account A | Compute GCP project A | Primary TRC TPU slice (`v6e-8` / `v5e-8` / `v4-8`) for Stage A SFT and Stage B GSPO |
+| TPU Compute Account B | Compute GCP project B | Secondary TRC TPU slice for parallel canary probes, Week-3 RFT rollouts, locked evals, or Stage B continuation |
+
+**Required cross-account setup before launching training:**
+
+1. **Grant cross-project GCS IAM from `javian67676767@gmail.com`.** Give the TPU VM service account (typically `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`) of **both** Compute Account A and Compute Account B object read/write access on the shared bucket:
+   ```bash
+   gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+     --member="serviceAccount:<COMPUTE_A_PROJECT_NUM>-compute@developer.gserviceaccount.com" \
+     --role="roles/storage.objectUser"
+
+   gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+     --member="serviceAccount:<COMPUTE_B_PROJECT_NUM>-compute@developer.gserviceaccount.com" \
+     --role="roles/storage.objectUser"
+   ```
+   (Use `--billing-project` / `gcp_project` pointing to the active compute project when invoking GCS clients if needed, and keep credentials isolated per VM—never copy `javian67676767@gmail.com` user credentials onto TPU VMs.)
+2. **Isolate write prefixes across the 2 compute accounts.** Never let Account A and Account B write to the same checkpoint directory concurrently. Keep immutable datasets at `gs://<bucket>/data/` and namespace mutable outputs per run/account:
+   - `gs://<bucket>/checkpoints/account_a/<run_id>/`
+   - `gs://<bucket>/checkpoints/account_b/<run_id>/`
+   - `gs://<bucket>/xla_cache/qwen3_5_9b/` (safe to share when keyed by JAX/libtpu version)
+   When handing off from SFT (Account A) to RFT or GSPO (Account B), pass `--resume-from` pointing at Account A's finalized `best` checkpoint and write new checkpoints under Account B's prefix.
+3. **Region alignment and egress control.** Create `gs://<bucket>` in the exact same region as the primary TRC TPU zone for `$0` internal transfer. If Account A and Account B receive TPU quota in **different** regions, inter-region GCS egress is billed to `javian67676767@gmail.com`—minimize it by copying packed shards once into each TPU host's RAM (`tmpfs`) at job startup rather than re-streaming every epoch.
+4. **Verify TRC compliance.** Ensure both compute accounts are billing-enabled GCP projects (required by TRC) and adhere to Google TRC program rules (open research requirement, public code/writeup, and no duplicate-account abuse).
+
 ### TRC scale-up dossier (day 20)
 Submit a 2-page report with:
 1. Baseline `MiMo-V2.6-Distill-Qwen-9B` vs SFT eval scores across SWE, Terminal-Bench, `gcloud`, and Systems ML.
@@ -192,23 +226,24 @@ Submit a 2-page report with:
 
 Exchange rate used: `1 SGD ≈ $0.768 USD` (385 SGD ≈ $296 USD).
 
-### Bucket A: Covered by TRC ($0)
+### Bucket A: Covered by TRC across 2 compute accounts ($0)
 | Component | Configuration | USD | SGD |
 | :--- | :--- | :--- | :--- |
-| Cloud TPU starter slice (30 days) | `v6e-8`, `v5e-8`, or `v4-8` | $0 | S$0 |
-| Bundled TPU host CPUs / RAM | 224 to 360 vCPUs, 384 to 1,440 GiB RAM | $0 | S$0 |
+| Cloud TPU starter slices (30 days x 2 accounts) | `v6e-8`, `v5e-8`, or `v4-8` on Compute Account A & B | $0 | S$0 |
+| Bundled TPU host CPUs / RAM | 224 to 360 vCPUs, 384 to 1,440 GiB RAM per host | $0 | S$0 |
 | Stage 2 scaled pod (upon approval) | `v5e-32` / `v6e-32` / `v4-64` | $0 | S$0 |
 
-### Bucket B: Covered by S$385 ($296 USD) GCP credits
-Put the GCS bucket in the same region as your TRC TPU zone for `$0` transfer.
+### Bucket B: Covered by S$385 ($296 USD) GCP credits (`javian67676767@gmail.com`)
+Put the shared GCS bucket in the same region as your primary TRC TPU zone for `$0` intra-region transfer. Note that any minor ancillary charges on Compute Accounts A & B (if not free-tier covered) require active billing on those projects, and any cross-region GCS reads from a mismatched TPU region are billed to `javian67676767@gmail.com`.
 
 | Component | Assumptions (3 months) | USD | SGD |
 | :--- | :--- | :--- | :--- |
-| GCS Standard Regional | ~400 GB avg at `$0.020/GB/mo` + Class A/B ops | $28 | S$36 |
+| GCS Standard Regional (`javian67676767@gmail.com`) | ~400 GB avg at `$0.020/GB/mo` + Class A/B ops | $28 | S$36 |
+| Cross-region GCS egress buffer (if TPU zones differ) | One-time `tmpfs` staging per run (~150–300 GB) | $0 to $15 | S$0 to S$20 |
 | Persistent disk staging (optional) | 250 GB PD-Balanced x 2 mo (`$0` if streaming to `tmpfs`) | $50 | S$65 |
 | Burst Spot CPU sandbox VM (optional) | `n2d-standard-32` Spot + 375 GB Local SSD x 100 hrs (`$0` if using TPU host CPUs) | $50 | S$65 |
 | Artifact Registry, IP, minimal logs | 20 GB base images, verbose Cloud Logging disabled | $15 | S$20 |
-| **GCP credits spent (lean plan)** | **Leaves S$199 ($153 USD) buffer for Stage 2** | **$143** | **S$186** |
+| **GCP credits spent (lean plan)** | **Leaves S$179 to S$199 ($138 to $153 USD) buffer for Stage 2** | **$143 to $158** | **S$186 to S$206** |
 
 ### Bucket C: Out-of-pocket cash (updated zero-waste rollout plan)
 | Component | Assumptions | USD | SGD |

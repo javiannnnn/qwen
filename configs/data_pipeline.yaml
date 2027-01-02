@@ -1,48 +1,193 @@
 model_id: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
 
 storage:
-  backend: "gcs"
-  uri: "gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe"
+  backend: "local"
+  uri: "data/sft/processed"
   gcp_project: "project-a8f3e4a3-d406-4ffd-a01"
   shard_max_rows: 1000
   shard_max_bytes: 134217728
 
 sources:
+  # 1. Local DeepSeek-V4.1-Flash-1214 8k distilled traces (SWE + gcloud)
+  - name: "deepseek_v4_1_flash_8k"
+    repo_or_path: "data/sft/distill_deepseek_v4_1_flash_8k/raw"
+    split: "train"
+    adapter: "canonical_parquet"
+    domain: "swe"
+    only_resolved: false
+
+  # 2. Public SWE multi-turn trajectories ($0)
+  - name: "swe_rebench_openhands"
+    repo_or_path: "nebius/SWE-rebench-openhands-trajectories"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "swe"
+    only_resolved: true
+    max_samples: 5000
+
   - name: "swe_smith_tool"
     repo_or_path: "SWE-bench/SWE-smith-trajectories"
     split: "tool"
     adapter: "swe_smith"
     domain: "swe"
     only_resolved: true
-    max_samples: 50
+    max_samples: 5000
 
-  - name: "openhands_sft"
-    repo_or_path: "SWE-Gym/OpenHands-SFT-Trajectories"
-    split: "train.success.oss"
-    adapter: "openhands_sft"
-    domain: "swe"
-    only_resolved: true
-    max_samples: 50
-
-  - name: "nebius_swe_agent"
-    repo_or_path: "nebius/SWE-agent-trajectories"
+  - name: "swe_hero_openhands"
+    repo_or_path: "nvidia/SWE-Hero-openhands-trajectories"
     split: "train"
-    adapter: "nebius_swe_agent"
+    adapter: "openhands_trajectory"
     domain: "swe"
-    only_resolved: true
-    max_samples: 50
+    only_resolved: false
+    max_samples: 4000
 
-  # Uncomment once DeepSeek-V4.1-Flash-1214 distillation shards are streamed into GCS:
-  # - name: "deepseek_v4_1_flash_swe"
-  #   repo_or_path: "gs://sft-data-a8f3e4a3/deepseek-v4.1-flash-swe/distill/deepseek-v4.1-flash-1214-swe-v1/raw"
-  #   split: "train"
-  #   adapter: "deepseek_v4_1_flash"
-  #   domain: "swe"
-  #   only_resolved: false
+  - name: "r2egym_sft"
+    repo_or_path: "R2E-Gym/R2EGym-SFT-Trajectories"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "swe"
+    only_resolved: false
+    max_samples: 2000
+
+  - name: "fable5_swe"
+    repo_or_path: "data/sft/fable5_swe"
+    split: "train"
+    adapter: "canonical_parquet"
+    domain: "swe"
+    only_resolved: false
+
+  # 3. Public Systems ML (Triton / CUDA / GPU kernels / Distributed / JAX) ($0)
+  - name: "kernelbook"
+    repo_or_path: "GPUMODE/KernelBook"
+    split: "train"
+    adapter: "kernelbook"
+    domain: "systems_ml"
+    only_resolved: false
+    max_samples: 10000
+
+  - name: "drkernel_coldstart"
+    repo_or_path: "hkust-nlp/drkernel-coldstart-8k"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "systems_ml"
+    only_resolved: false
+    max_samples: 9000
+
+  - name: "triton_sft_v2"
+    repo_or_path: "cdreetz/triton-sft-dataset-6k-v2"
+    split: "train"
+    adapter: "prompt_completion"
+    domain: "systems_ml"
+    only_resolved: false
+    max_samples: 6000
+
+  - name: "nemotron_systems_ml"
+    repo_or_path: "nvidia/Nemotron-Cascade-2-SFT-Data"
+    config_name: "science"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "systems_ml"
+    only_resolved: false
+    max_samples: 1000
+    max_scan_rows: 8000
+    keyword_filter:
+      - "pytorch"
+      - "torch."
+      - "fsdp"
+      - "jax"
+      - "triton"
+      - "cuda"
+      - "gpu"
+      - "tpu"
+      - "xla"
+      - "distributed"
+      - "transformer"
+      - "gradient"
+
+  # 4. Public Terminal, Kubernetes & gcloud ($0)
+  - name: "gcloud_multiturn_sft"
+    repo_or_path: "data/sft/gcloud_multiturn_sft"
+    split: "train"
+    adapter: "canonical_parquet"
+    domain: "gcloud"
+    only_resolved: false
+
+  - name: "litecoder_terminal"
+    repo_or_path: "Lite-Coder/LiteCoder-Terminal-SFT"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "terminal"
+    only_resolved: false
+    max_samples: 2000
+
+  - name: "nemotron_terminal_agent"
+    repo_or_path: "nvidia/Nemotron-Cascade-2-SFT-Data"
+    config_name: "terminal_agent"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "terminal"
+    only_resolved: false
+    max_samples: 2500
+
+  - name: "k8s_crashloop"
+    repo_or_path: "rmems/k8s-crashloop-trajectories"
+    split: "train"
+    adapter: "k8s_crashloop"
+    domain: "terminal"
+    only_resolved: true
+    max_samples: 500
+
+  - name: "devops_sft"
+    repo_or_path: "jalpan04/devops-sft-dataset"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "terminal"
+    only_resolved: false
+    max_samples: 500
+
+  # 5. Replay & General Reasoning Anchor ($0)
+  - name: "nemotron_replay_math"
+    repo_or_path: "nvidia/Nemotron-Cascade-2-SFT-Data"
+    config_name: "math"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "replay"
+    only_resolved: false
+    max_samples: 3500
+
+  - name: "nemotron_replay_science"
+    repo_or_path: "nvidia/Nemotron-Cascade-2-SFT-Data"
+    config_name: "science"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "replay"
+    only_resolved: false
+    max_samples: 3500
+
+  - name: "nemotron_replay_if"
+    repo_or_path: "nvidia/Nemotron-Cascade-2-SFT-Data"
+    config_name: "instruction_following"
+    split: "train"
+    adapter: "openhands_trajectory"
+    domain: "replay"
+    only_resolved: false
+    max_samples: 3000
+
+  - name: "fable5_replay"
+    repo_or_path: "data/sft/fable5_replay"
+    split: "train"
+    adapter: "canonical_parquet"
+    domain: "replay"
+    only_resolved: false
 
 decontamination:
   - name: "swebench_verified"
     repo_or_path: "SWE-bench/SWE-bench_Verified"
+    split: "test"
+    id_column: "instance_id"
+    text_column: "problem_statement"
+  - name: "eval_locked_all_domains"
+    repo_or_path: "data/eval/eval_locked.jsonl"
     split: "test"
     id_column: "instance_id"
     text_column: "problem_statement"
@@ -58,10 +203,12 @@ cleaning:
   minhash_shingle_size: 5
   decontam_ngram_size: 13
   max_repeated_tool_calls: 4
-  require_tool_call_pairing: true
+  # Many public SWE-bench/OpenHands datasets omit tool_call_id on tool turns or end on a finish tool call.
+  require_tool_call_pairing: false
 
+# Keep verification off for the $0 local build; flip enabled: true when ready to run gemini-decision-1.
 verification:
-  enabled: true
+  enabled: false
   provider: "gemini_decision"
   model: "gemini-decision-1"
   base_url: "https://generativelanguage.googleapis.com/v1beta/decisions"
@@ -84,13 +231,26 @@ verification:
 tokenization:
   model_id: "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
   max_length: 131072
-  active_cap_ratio: 0.375
+  active_cap_ratio: 0.75
   active_cap_align: 256
 
 packing:
   length_buckets: [16384, 32768, 65536, 131072]
-  active_cap_ratio: 0.375
+  active_cap_ratio: 0.75
   active_cap_align: 256
   curriculum: "short_to_long"
-  val_fraction: 0.1
+  val_fraction: 0.05
   seed: 42
+  target_train_tokens: 750000000
+  domain_target_ratios:
+    swe: 0.45
+    systems_ml: 0.25
+    terminal: 0.13
+    gcloud: 0.02
+    replay: 0.15
+  domain_max_repeat:
+    swe: 1
+    systems_ml: 2
+    terminal: 2
+    gcloud: 8
+    replay: 2

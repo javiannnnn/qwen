@@ -3,12 +3,12 @@ model: "deepseek-flash"
 base_url: "https://api.deepseek.com/v1"
 api_key_env: "DEEPSEEK_API_KEY"
 mode: "gold_patch_reconstruct"
-tasks_path: "data/distill_tasks_8k.jsonl"
+tasks_path: "data/sft/distill_tasks_8k.jsonl"
 thinking_enabled: true
 temperature: 0.6
 max_tokens: 16384
 timeout_seconds: 180.0
-concurrency: 12
+concurrency: 40
 max_retries: 5
 
 storage:

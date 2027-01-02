@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,6 +11,8 @@ import pyarrow.parquet as pq
 import xxhash
 import yaml
 from pydantic import BaseModel, Field, model_validator
+
+from data_pipeline._io import DEFAULT_GCP_PROJECT, atomic_write_file
 
 Role = Literal["system", "user", "assistant", "tool"]
 VerdictDecision = Literal["accept", "reject", "escalate"]
@@ -176,11 +177,14 @@ class SourceSpec(BaseModel):
 
     name: str
     repo_or_path: str
+    config_name: str | None = None
     split: str = "train"
     adapter: str
     domain: str = "swe"
     only_resolved: bool = True
     max_samples: int | None = None
+    keyword_filter: list[str] = Field(default_factory=list)
+    max_scan_rows: int | None = None
 
 
 class DecontamSpec(BaseModel):
@@ -214,7 +218,7 @@ class StorageConfig(BaseModel):
 
     backend: Literal["local", "gcs"] = "local"
     uri: str = "data/processed"
-    gcp_project: str | None = "project-a8f3e4a3-d406-4ffd-a01"
+    gcp_project: str | None = DEFAULT_GCP_PROJECT
     shard_max_rows: int = 1000
     shard_max_bytes: int = 134_217_728
 
@@ -237,7 +241,7 @@ class VerificationConfig(BaseModel):
     model: str = "gemini-decision-1"
     base_url: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
     auth_mode: Literal["adc", "api_key"] = "adc"
-    gcp_project: str | None = "project-a8f3e4a3-d406-4ffd-a01"
+    gcp_project: str | None = DEFAULT_GCP_PROJECT
     api_key_env: str = "GEMINI_API_KEY"
     accept_threshold: float = 0.85
     reject_threshold: float = 0.25
@@ -266,6 +270,9 @@ class PackingConfig(BaseModel):
     curriculum: Literal["short_to_long", "none"] = "short_to_long"
     val_fraction: float = 0.1
     seed: int = 42
+    target_train_tokens: int | None = None
+    domain_target_ratios: dict[str, float] = Field(default_factory=dict)
+    domain_max_repeat: dict[str, int] = Field(default_factory=dict)
 
 
 class PipelineConfig(BaseModel):
@@ -352,30 +359,15 @@ VERDICT_ARROW_SCHEMA = pa.schema(
 
 def write_parquet_atomic(table: pa.Table, path: Path) -> None:
     """Write a PyArrow table to a pid-scoped temp file and atomically replace target."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    try:
-        pq.write_table(table, tmp_path, compression="zstd")
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    atomic_write_file(path, lambda tmp: pq.write_table(table, tmp, compression="zstd"))
 
 
 def write_json_atomic(data: dict[str, Any], path: Path) -> None:
     """Write JSON data to a pid-scoped temp file and atomically replace target."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    atomic_write_file(
+        path,
+        lambda tmp: tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8"),
+    )
 
 
 def canonical_to_table(trajs: list[CanonicalTrajectory]) -> pa.Table:

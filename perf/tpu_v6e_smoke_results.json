@@ -1,0 +1,60 @@
+{
+  "provenance": "measured on live Cloud TPU v6e-1 (asia-northeast1-b), JAX 0.6.2, 7 trials x 3 independent runs",
+  "hardware": {
+    "accelerator_type": "v6e-1",
+    "zone": "asia-northeast1-b",
+    "jax_version": "0.6.2",
+    "peak_bf16_tflops": 918.0,
+    "peak_int8_tops": 1836.0
+  },
+  "workload": {
+    "model": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
+    "d_model": 4096,
+    "d_ff": 12288,
+    "vocab_size": 248320,
+    "seq_len": 8192,
+    "active_cap": 3072
+  },
+  "components": {
+    "ffn_bf16_1layer": {
+      "p50_ms": 9.966,
+      "run_range_ms": [9.953, 10.008],
+      "achieved_tflops": 744.7,
+      "bf16_mfu_pct": 81.12
+    },
+    "ffn_int8_1layer": {
+      "p50_ms": 5.353,
+      "run_range_ms": [5.102, 5.828],
+      "achieved_tflops": 1386.46,
+      "bf16_mfu_pct": 151.03,
+      "int8_mfu_pct": 75.51,
+      "speedup_vs_bf16": 1.86
+    },
+    "gdn_chunk128_1layer": {
+      "p50_ms": 28.812,
+      "run_range_ms": [27.99, 29.428]
+    },
+    "gdn_chunk256_1layer": {
+      "p50_ms": 27.422,
+      "run_range_ms": [26.831, 27.773]
+    },
+    "full_attn_1layer": {
+      "p50_ms": 55.326,
+      "run_range_ms": [55.061, 56.17]
+    },
+    "ac_cce_active_cap": {
+      "p50_ms": 107.755,
+      "run_range_ms": [107.439, 108.416],
+      "achieved_tflops": 173.98,
+      "bf16_mfu_pct": 18.95,
+      "speedup_vs_uncompacted": 2.38
+    },
+    "full_cce_uncompacted": {
+      "p50_ms": 256.246,
+      "run_range_ms": [255.775, 256.89],
+      "achieved_tflops": 195.1,
+      "bf16_mfu_pct": 21.25
+    }
+  },
+  "end_to_end_1chip_note": "4-layer 3:1 hybrid block + untied embed/lm_head + BF16 Kahan AdamW (comp/m/v) hit HBM OOM on 1x v6e-1 (needed 96 MiB more with 3.45 MiB free), confirming multi-chip FSDP (v6e-8) is required."
+}

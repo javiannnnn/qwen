@@ -1,10 +1,7 @@
-"""Pure cleaning, secret scrubbing, quality checks, deduplication, and decontamination."""
-
 from __future__ import annotations
 
 import json
 import re
-import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +9,12 @@ from typing import Any
 
 from datasketch import MinHash, MinHashLSH
 
+from data_pipeline._io import (
+    count_repeated_tool_calls,
+    iter_jsonl,
+    retry_io,
+    trajectory_char_length,
+)
 from data_pipeline.schema import (
     CanonicalTrajectory,
     CleaningConfig,
@@ -35,19 +38,16 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
 def _clean_text(text: str) -> str:
-    normalized = unicodedata.normalize("NFC", text)
-    cleaned_chars = [
-        ch
-        for ch in normalized
-        if ch in ("\n", "\r", "\t") or (ord(ch) >= 32 and ord(ch) != 127 and not (0x80 <= ord(ch) <= 0x9F))
-    ]
-    out = "".join(cleaned_chars)
-    for pattern in SECRET_PATTERNS:
-        out = pattern.sub("[REDACTED_SECRET]", out)
-    if not out.strip():
+    if not text:
         return ""
-    return out
+    text = _CONTROL_CHARS_RE.sub("", unicodedata.normalize("NFC", text))
+    for pattern in SECRET_PATTERNS:
+        text = pattern.sub("[REDACTED_SECRET]", text)
+    return text if text.strip() else ""
 
 
 def normalize_and_scrub(traj: CanonicalTrajectory) -> CanonicalTrajectory:
@@ -116,25 +116,14 @@ def _has_unmatched_tool_calls(messages: list[Message]) -> bool:
                 if tc.id:
                     emitted_ids.add(tc.id)
         elif msg.role == "tool" and msg.tool_call_id:
-            if emitted_ids and msg.tool_call_id not in emitted_ids:
+            if msg.tool_call_id not in emitted_ids:
                 return True
             responded_ids.add(msg.tool_call_id)
-    if emitted_ids and not emitted_ids.issubset(responded_ids):
-        return True
-    return False
+    return bool(emitted_ids) and not emitted_ids.issubset(responded_ids)
 
 
 def _has_tool_thrashing_loop(messages: list[Message], max_repeated: int) -> bool:
-    counts: dict[tuple[str, str], int] = {}
-    for msg in messages:
-        if msg.role != "assistant":
-            continue
-        for tc in msg.tool_calls:
-            key = (tc.name, tc.arguments.strip())
-            counts[key] = counts.get(key, 0) + 1
-            if counts[key] > max_repeated:
-                return True
-    return False
+    return any(c > max_repeated for c in count_repeated_tool_calls(messages).values())
 
 
 def validate_quality(traj: CanonicalTrajectory, cfg: CleaningConfig) -> str | None:
@@ -146,21 +135,15 @@ def validate_quality(traj: CanonicalTrajectory, cfg: CleaningConfig) -> str | No
     if not any(m.content.strip() or m.reasoning_content or m.tool_calls for m in assistant_msgs):
         return "no_assistant_turn"
 
-    total_chars = sum(
-        len(m.content)
-        + len(m.reasoning_content or "")
-        + sum(len(tc.name) + len(tc.arguments) for tc in m.tool_calls)
-        for m in traj.messages
-    )
+    last_assistant = assistant_msgs[-1]
+    if not last_assistant.content.strip() and not last_assistant.tool_calls:
+        return "truncated_final_assistant"
+
+    total_chars = trajectory_char_length(traj.messages)
     if total_chars < cfg.min_chars:
         return "too_short_chars"
 
-    assistant_chars = sum(
-        len(m.content)
-        + len(m.reasoning_content or "")
-        + sum(len(tc.name) + len(tc.arguments) for tc in m.tool_calls)
-        for m in assistant_msgs
-    )
+    assistant_chars = trajectory_char_length(assistant_msgs)
     if assistant_chars < cfg.min_assistant_chars:
         return "too_short_assistant_chars"
 
@@ -194,8 +177,8 @@ def deduplicate_exact(trajs: list[CanonicalTrajectory]) -> list[CanonicalTraject
     return kept
 
 
-def _word_shingles(text: str, shingle_size: int) -> set[bytes]:
-    words = text.lower().split()
+def _word_shingles(text: str, shingle_size: int, max_words: int = 2000) -> set[bytes]:
+    words = text.lower().split()[:max_words]
     if not words:
         return set()
     if len(words) < shingle_size:
@@ -209,12 +192,12 @@ def deduplicate_minhash(
     num_perm: int = 128,
     shingle_size: int = 5,
 ) -> list[CanonicalTrajectory]:
-    """Near-duplicate filtering via MinHash + LSH over user/assistant word shingles."""
+    """Near-duplicate filtering via vectorized MinHash + LSH over user/assistant word shingles."""
     if len(trajs) <= 1:
         return list(trajs)
 
     lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
-    shingles_by_key: dict[str, set[bytes]] = {}
+    minhashes_by_key: dict[str, MinHash] = {}
     kept: list[CanonicalTrajectory] = []
 
     for idx, traj in enumerate(trajs):
@@ -226,24 +209,16 @@ def deduplicate_minhash(
             continue
 
         mh = MinHash(num_perm=num_perm)
-        for sh in shingles:
-            mh.update(sh)
+        mh.update_batch(list(shingles))
 
-        candidates = lsh.query(mh)
-        is_dup = False
-        for cand_key in candidates:
-            cand_shingles = shingles_by_key[cand_key]
-            union_size = len(shingles | cand_shingles)
-            if union_size > 0 and (len(shingles & cand_shingles) / union_size) >= threshold:
-                is_dup = True
-                break
-
-        if is_dup:
+        if any(mh.jaccard(minhashes_by_key[k]) >= threshold for k in lsh.query(mh)):
             continue
 
         lsh.insert(key, mh)
-        shingles_by_key[key] = shingles
+        minhashes_by_key[key] = mh
         kept.append(traj)
+        if (idx + 1) % 5000 == 0:
+            print(f"[clean:minhash] processed {idx + 1}/{len(trajs)} kept={len(kept)}", flush=True)
 
     return kept
 
@@ -268,29 +243,17 @@ def _fetch_benchmark_rows(spec: DecontamSpec, max_retries: int = 5) -> list[dict
     local_path = Path(spec.repo_or_path)
     if local_path.exists():
         if local_path.suffix == ".jsonl":
-            rows = []
-            with local_path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.strip():
-                        rows.append(json.loads(line))
-            return rows
+            return list(iter_jsonl(local_path))
         return json.loads(local_path.read_text(encoding="utf-8"))
 
     from datasets import load_dataset
 
-    last_err: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            ds = load_dataset(spec.repo_or_path, split=spec.split)
-            cols = [c for c in (spec.id_column, spec.text_column) if c in ds.column_names]
-            ds = ds.select_columns(cols)
-            return [dict(row) for row in ds]
-        except (OSError, ConnectionError, TimeoutError) as exc:
-            last_err = exc
-            if attempt + 1 < max_retries:
-                time.sleep(1.0 * (2**attempt))
-    assert last_err is not None
-    raise last_err
+    def _load() -> list[dict[str, Any]]:
+        ds = load_dataset(spec.repo_or_path, split=spec.split)
+        cols = [c for c in (spec.id_column, spec.text_column) if c in ds.column_names]
+        return [dict(row) for row in ds.select_columns(cols)]
+
+    return retry_io(_load, max_retries=max_retries)
 
 
 def load_benchmark_reference(
@@ -364,13 +327,15 @@ def clean_corpus(
     quality_drops: dict[str, int] = {}
     quality_passed: list[CanonicalTrajectory] = []
 
-    for traj in trajs:
+    for idx, traj in enumerate(trajs):
         scrubbed = normalize_and_scrub(traj)
         reason = validate_quality(scrubbed, cfg)
         if reason is not None:
             quality_drops[reason] = quality_drops.get(reason, 0) + 1
             continue
         quality_passed.append(scrubbed)
+        if (idx + 1) % 5000 == 0:
+            print(f"[clean:quality] processed {idx + 1}/{input_count} passed={len(quality_passed)}", flush=True)
 
     exact_deduped = deduplicate_exact(quality_passed)
     exact_drops = len(quality_passed) - len(exact_deduped)

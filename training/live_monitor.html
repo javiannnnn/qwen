@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiMo-V2.6 · Live Training Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<style>
+  :root {
+    --bg: #090b0f;
+    --ink: #f1f5f9;
+    --ink-muted: rgba(241, 245, 249, 0.56);
+    --ink-faint: rgba(241, 245, 249, 0.28);
+    --line: rgba(241, 245, 249, 0.11);
+    --accent: #22d3ee;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Space Grotesk", "Plus Jakarta Sans", "Bahnschrift", "Segoe UI Variable", sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 24px 32px 48px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .sub {
+    color: var(--ink-muted);
+    font-size: 13px;
+    margin-left: 10px;
+    font-weight: 400;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 13px;
+    color: var(--ink-muted);
+  }
+  .status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    background: var(--accent);
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .status-dot.idle { background: var(--ink-faint); }
+  button {
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  button:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .summary-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 16px 24px;
+    padding: 18px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .kv-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-muted);
+    margin-bottom: 4px;
+  }
+  .kv-value {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+  .kv-value.accent { color: var(--accent); }
+  section {
+    margin-top: 28px;
+  }
+  h2 {
+    margin: 0 0 12px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.10em;
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 24px 32px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  .chart-cell {
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    position: relative;
+  }
+  .chart-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 4px;
+  }
+  .chart-title {
+    font-size: 12px;
+    color: var(--ink-muted);
+    letter-spacing: 0.02em;
+  }
+  .chart-value {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .chart-svg {
+    width: 100%;
+    height: 160px;
+    display: block;
+    overflow: visible;
+  }
+  .axis text {
+    fill: var(--ink-muted);
+    font-size: 10px;
+    font-family: inherit;
+  }
+  .axis line, .axis path {
+    stroke: var(--line);
+    shape-rendering: crispEdges;
+  }
+  .grid-line {
+    stroke: rgba(241, 245, 249, 0.06);
+    stroke-width: 1;
+  }
+  .empty {
+    fill: var(--ink-faint);
+    font-size: 12px;
+  }
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: #11161d;
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--ink);
+    opacity: 0;
+    z-index: 20;
+    white-space: nowrap;
+  }
+  .error-banner {
+    display: none;
+    margin-top: 12px;
+    padding: 8px 12px;
+    border-left: 2px solid var(--accent);
+    color: var(--ink-muted);
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div>
+      <h1>MiMo-V2.6-Distill-Qwen-9B <span class="sub">Live D3.js Training Monitor</span></h1>
+    </div>
+    <div class="controls">
+      <span><span id="statusDot" class="status-dot idle"></span><span id="statusText">Connecting…</span></span>
+      <span id="updatedText">—</span>
+      <button id="toggleBtn" type="button">Pause</button>
+      <button id="refreshBtn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <div id="errorBanner" class="error-banner"></div>
+
+  <div id="summaryStrip" class="summary-strip"></div>
+
+  <section>
+    <h2>Stage A · SFT — Prediction Loss, Perplexity, MFU &amp; Entropy</h2>
+    <div id="sftGrid" class="grid"></div>
+  </section>
+
+  <section>
+    <h2>Stage B · GSPO — KL Divergence, Policy Loss, Reward &amp; Pass Rate</h2>
+    <div id="gspoGrid" class="grid"></div>
+  </section>
+</div>
+
+<div id="tooltip" class="tooltip"></div>
+
+<script>
+const SFT_CHARTS = [
+  { key: "loss", title: "Prediction Loss (CE)", fmt: d3.format(".4f"), accent: true },
+  { key: "perplexity", title: "Perplexity (exp loss)", fmt: d3.format(".3f"), accent: true },
+  { key: "mfu", title: "MFU (%)", fmt: (v) => d3.format(".2f")(v) + "%", scale: 100, accent: true },
+  { key: "tokens_per_sec", title: "Tokens / sec", fmt: d3.format(",.0f"), accent: false },
+  { key: "val_loss", title: "Validation Loss", fmt: d3.format(".4f"), accent: false },
+  { key: "mean_entropy", title: "Token Entropy (nats)", fmt: d3.format(".4f"), accent: false },
+  { key: "grad_norm", title: "Gradient Norm", fmt: d3.format(".4f"), accent: false },
+  { key: "step_time_sec", title: "Step Time (sec)", fmt: d3.format(".2f"), accent: false },
+];
+
+const GSPO_CHARTS = [
+  { key: "approx_kl", title: "Approx KL Divergence", fmt: d3.format(".6f"), accent: true },
+  { key: "loss", title: "GSPO Policy Loss", fmt: d3.format(".4f"), accent: true },
+  { key: "mean_reward", title: "Mean Reward", fmt: d3.format(".4f"), accent: false },
+  { key: "pass_rate", title: "Pass Rate", fmt: d3.format(".1%"), accent: false },
+];
+
+let paused = false;
+let lastPayload = null;
+const tooltip = d3.select("#tooltip");
+
+function buildCells(containerId, specs) {
+  const root = d3.select(containerId);
+  root.selectAll("*").remove();
+  specs.forEach((s) => {
+    const cell = root.append("div").attr("class", "chart-cell").attr("data-key", s.key);
+    const head = cell.append("div").attr("class", "chart-head");
+    head.append("span").attr("class", "chart-title").text(s.title);
+    head.append("span").attr("class", "chart-value").text("—");
+    cell.append("svg").attr("class", "chart-svg");
+  });
+}
+
+function renderSummary(payload) {
+  const sft = payload.summary.sft_latest || {};
+  const gspo = payload.summary.gspo_latest || {};
+  const items = [
+    { label: "SFT Step", value: sft.step != null ? `${sft.step}` : "Compiling…", accent: true },
+    { label: "Prediction Loss", value: sft.loss != null ? sft.loss.toFixed(4) : "—", accent: false },
+    { label: "Perplexity", value: sft.perplexity != null ? sft.perplexity.toFixed(3) : "—", accent: false },
+    { label: "MFU", value: sft.mfu != null ? `${(sft.mfu * 100).toFixed(2)}%` : "—", accent: true },
+    { label: "Tokens / sec", value: sft.tokens_per_sec != null ? d3.format(",.0f")(sft.tokens_per_sec) : "—", accent: false },
+    { label: "Entropy (nats)", value: sft.mean_entropy != null ? sft.mean_entropy.toFixed(4) : "—", accent: false },
+    { label: "GSPO KL Div", value: gspo.approx_kl != null ? gspo.approx_kl.toFixed(6) : "—", accent: false },
+    { label: "Learning Rate", value: sft.learning_rate != null ? Number(sft.learning_rate).toExponential(2) : "—", accent: false },
+  ];
+  const root = d3.select("#summaryStrip");
+  root.selectAll("*").remove();
+  items.forEach((it) => {
+    const d = root.append("div");
+    d.append("div").attr("class", "kv-label").text(it.label);
+    d.append("div").attr("class", it.accent ? "kv-value accent" : "kv-value").text(it.value);
+  });
+}
+
+function drawChart(cellSel, rows, spec) {
+  const mult = spec.scale || 1;
+  const data = rows
+    .filter((r) => r[spec.key] !== null && r[spec.key] !== undefined && Number.isFinite(Number(r[spec.key])))
+    .map((r) => ({ step: Number(r.step), value: Number(r[spec.key]) * mult }));
+
+  cellSel.select(".chart-value").text(data.length ? spec.fmt(data[data.length - 1].value) : "—");
+
+  const svg = cellSel.select("svg");
+  const box = svg.node().getBoundingClientRect();
+  const width = Math.max(260, Math.floor(box.width || 360));
+  const height = 160;
+  const margin = { top: 12, right: 14, bottom: 22, left: 48 };
+  const innerW = width - margin.left - margin.right;
+  const innerH = height - margin.top - margin.bottom;
+
+  svg.attr("viewBox", `0 0 ${width} ${height}`);
+  svg.selectAll("*").remove();
+
+  if (!data.length) {
+    svg.append("text")
+      .attr("class", "empty")
+      .attr("x", 8)
+      .attr("y", height / 2)
+      .text("Waiting for metrics…");
+    return;
+  }
+
+  const g = svg.append("g").attr("transform", `translate(${margin.left},${margin.top})`);
+  const xExt = d3.extent(data, (d) => d.step);
+  const x = d3.scaleLinear()
+    .domain(xExt[0] === xExt[1] ? [xExt[0] - 0.5, xExt[1] + 0.5] : xExt)
+    .range([0, innerW]);
+
+  let yMin = d3.min(data, (d) => d.value);
+  let yMax = d3.max(data, (d) => d.value);
+  const pad = yMax === yMin ? Math.max(Math.abs(yMax) * 0.1, 0.1) : (yMax - yMin) * 0.1;
+  const y = d3.scaleLinear().domain([yMin - pad, yMax + pad]).nice(4).range([innerH, 0]);
+
+  const yTicks = y.ticks(4);
+  g.selectAll(".grid-line")
+    .data(yTicks)
+    .enter()
+    .append("line")
+    .attr("class", "grid-line")
+    .attr("x1", 0)
+    .attr("x2", innerW)
+    .attr("y1", (d) => y(d))
+    .attr("y2", (d) => y(d));
+
+  const xAxis = d3.axisBottom(x).ticks(5).tickFormat(d3.format("d"));
+  const yAxis = d3.axisLeft(y).ticks(4).tickFormat((d) => d3.format(".3~g")(d));
+  g.append("g").attr("class", "axis").attr("transform", `translate(0,${innerH})`).call(xAxis);
+  g.append("g").attr("class", "axis").call(yAxis);
+
+  const stroke = spec.accent ? "#22d3ee" : "rgba(241, 245, 249, 0.78)";
+  const line = d3.line().x((d) => x(d.step)).y((d) => y(d.value));
+  g.append("path")
+    .datum(data)
+    .attr("fill", "none")
+    .attr("stroke", stroke)
+    .attr("stroke-width", 1.75)
+    .attr("d", line);
+
+  const hoverLine = g.append("line")
+    .attr("stroke", "rgba(241, 245, 249, 0.25)")
+    .attr("stroke-width", 1)
+    .attr("y1", 0)
+    .attr("y2", innerH)
+    .style("opacity", 0);
+
+  const dot = g.append("circle")
+    .attr("r", 3)
+    .attr("fill", stroke)
+    .style("opacity", 0);
+
+  const bisect = d3.bisector((d) => d.step).left;
+  g.append("rect")
+    .attr("width", innerW)
+    .attr("height", innerH)
+    .attr("fill", "transparent")
+    .on("mousemove", (event) => {
+      const [mx] = d3.pointer(event);
+      const sVal = x.invert(mx);
+      const idx = bisect(data, sVal, 1);
+      const d0 = data[idx - 1];
+      const d1 = data[idx] || d0;
+      const pt = sVal - d0.step > d1.step - sVal ? d1 : d0;
+      const px = x(pt.step);
+      const py = y(pt.value);
+      hoverLine.attr("x1", px).attr("x2", px).style("opacity", 1);
+      dot.attr("cx", px).attr("cy", py).style("opacity", 1);
+      tooltip
+        .style("opacity", 1)
+        .style("left", `${event.clientX + 12}px`)
+        .style("top", `${event.clientY - 28}px`)
+        .text(`step ${pt.step} · ${spec.fmt(pt.value)}`);
+    })
+    .on("mouseleave", () => {
+      hoverLine.style("opacity", 0);
+      dot.style("opacity", 0);
+      tooltip.style("opacity", 0);
+    });
+}
+
+function render(payload) {
+  lastPayload = payload;
+  const dot = document.getElementById("statusDot");
+  const statusText = document.getElementById("statusText");
+  const updatedText = document.getElementById("updatedText");
+  const errBanner = document.getElementById("errorBanner");
+
+  const active = payload.sft_rows.length > 0 || payload.gspo_rows.length > 0;
+  dot.className = active ? "status-dot" : "status-dot idle";
+  statusText.textContent = payload.source || "Live";
+  updatedText.textContent = payload.last_updated ? `Updated ${payload.last_updated}` : "—";
+
+  if (payload.error) {
+    errBanner.style.display = "block";
+    errBanner.textContent = payload.error;
+  } else {
+    errBanner.style.display = "none";
+  }
+
+  renderSummary(payload);
+  SFT_CHARTS.forEach((spec) => {
+    drawChart(d3.select(`#sftGrid .chart-cell[data-key="${spec.key}"]`), payload.sft_rows, spec);
+  });
+  GSPO_CHARTS.forEach((spec) => {
+    drawChart(d3.select(`#gspoGrid .chart-cell[data-key="${spec.key}"]`), payload.gspo_rows, spec);
+  });
+}
+
+async function fetchMetrics() {
+  try {
+    const res = await fetch("/api/metrics", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    render(await res.json());
+  } catch (err) {
+    document.getElementById("statusDot").className = "status-dot idle";
+    document.getElementById("statusText").textContent = "Disconnected";
+  }
+}
+
+buildCells("#sftGrid", SFT_CHARTS);
+buildCells("#gspoGrid", GSPO_CHARTS);
+
+document.getElementById("toggleBtn").addEventListener("click", (e) => {
+  paused = !paused;
+  e.target.textContent = paused ? "Resume" : "Pause";
+});
+document.getElementById("refreshBtn").addEventListener("click", fetchMetrics);
+window.addEventListener("resize", () => { if (lastPayload) render(lastPayload); });
+
+fetchMetrics();
+setInterval(() => { if (!paused) fetchMetrics(); }, 5000);
+</script>
+</body>
+</html>

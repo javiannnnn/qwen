@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+import pyarrow as pa
 
 from data_pipeline.clean import clean_corpus, load_benchmark_reference
 from data_pipeline.ingest import ingest_all
@@ -20,7 +23,7 @@ from data_pipeline.schema import (
     table_to_tokenized,
     tokenized_to_table,
 )
-from data_pipeline.storage import ShardStore, build_shard_store
+from data_pipeline.storage import ShardStore, build_shard_store, write_sharded_tables
 from data_pipeline.tokenize_mask import (
     HFTokenizerAdapter,
     TokenizerAdapter,
@@ -29,49 +32,190 @@ from data_pipeline.tokenize_mask import (
 from data_pipeline.verify import EscalationJudge, TrajectoryVerifier, verify_corpus
 
 ALL_STAGES = ("ingest", "clean", "verify", "tokenize", "pack")
+T = TypeVar("T")
 
 
-def _write_sharded_table_items(
-    store: ShardStore,
-    prefix: str,
-    items: list[Any],
-    to_table: Any,
-    shard_max_rows: int,
-) -> int:
-    if not items:
-        store.write_shard(prefix, 0, to_table([]))
-        return 1
-    num_shards = 0
-    for shard_idx, start in enumerate(range(0, len(items), shard_max_rows)):
-        chunk = items[start : start + shard_max_rows]
-        store.write_shard(prefix, shard_idx, to_table(chunk))
-        num_shards += 1
-    return num_shards
-
-
-def _load_canonical_shards(store: ShardStore, prefix: str) -> list[CanonicalTrajectory]:
-    if not store.exists(f"{prefix}/_SUCCESS.json"):
-        raise FileNotFoundError(f"Missing stage commit marker: {store.uri_for(f'{prefix}/_SUCCESS.json')}")
-    out: list[CanonicalTrajectory] = []
+def _load_stage_shards(
+    store: ShardStore, prefix: str, from_table: Callable[[pa.Table], list[T]]
+) -> list[T]:
+    marker = f"{prefix}/_SUCCESS.json"
+    if not store.exists(marker):
+        raise FileNotFoundError(f"Missing stage commit marker: {store.uri_for(marker)}")
+    out: list[T] = []
     for table in store.iter_shards(prefix):
-        out.extend(table_to_canonical(table))
-    return out
-
-
-def _load_tokenized_shards(store: ShardStore, prefix: str) -> list[TokenizedTrajectory]:
-    if not store.exists(f"{prefix}/_SUCCESS.json"):
-        raise FileNotFoundError(f"Missing stage commit marker: {store.uri_for(f'{prefix}/_SUCCESS.json')}")
-    out: list[TokenizedTrajectory] = []
-    for table in store.iter_shards(prefix):
-        out.extend(table_to_tokenized(table))
+        out.extend(from_table(table))
     return out
 
 
 def _load_raw_trajectories(config: PipelineConfig, store: ShardStore) -> list[CanonicalTrajectory]:
     trajs: list[CanonicalTrajectory] = []
     for spec in config.sources:
-        trajs.extend(_load_canonical_shards(store, f"raw/{spec.name}"))
+        trajs.extend(_load_stage_shards(store, f"raw/{spec.name}", table_to_canonical))
     return trajs
+
+
+def _resolve_decontam_cache_dir(store: ShardStore) -> Path:
+    if store.root_uri.startswith("gs://"):
+        return Path(".cache/decontam")
+    return Path(store.root_uri) / "cache"
+
+
+def _run_clean_stage(
+    config: PipelineConfig,
+    store: ShardStore,
+    raw_trajs: list[CanonicalTrajectory] | None,
+    *,
+    force: bool,
+) -> tuple[list[CanonicalTrajectory] | None, dict[str, Any]]:
+    marker = "clean/_SUCCESS.json"
+    if store.exists(marker) and not force:
+        return None, {"status": "skipped", "stats": store.read_json(marker)}
+
+    if raw_trajs is None:
+        raw_trajs = _load_raw_trajectories(config, store)
+    bench_index = (
+        load_benchmark_reference(
+            config.decontamination,
+            cache_dir=_resolve_decontam_cache_dir(store),
+            ngram_size=config.cleaning.decontam_ngram_size,
+        )
+        if config.decontamination
+        else None
+    )
+    clean_trajs, stats = clean_corpus(raw_trajs, config.cleaning, bench_index)
+    stats["num_shards"] = write_sharded_tables(
+        store, "clean", clean_trajs, canonical_to_table, config.storage.shard_max_rows
+    )
+    store.write_json(marker, stats)
+    return clean_trajs, {"status": "executed", "stats": stats}
+
+
+def _run_verify_stage(
+    config: PipelineConfig,
+    store: ShardStore,
+    clean_trajs: list[CanonicalTrajectory] | None,
+    *,
+    force: bool,
+    verifier: TrajectoryVerifier | None,
+    escalation_judge: EscalationJudge | None,
+) -> tuple[list[CanonicalTrajectory] | None, dict[str, Any]]:
+    if not config.verification.enabled:
+        return None, {"status": "disabled", "stats": {"enabled": False}}
+    marker = "verify/accepted/_SUCCESS.json"
+    if store.exists(marker) and not force:
+        return None, {"status": "skipped", "stats": store.read_json(marker)}
+
+    if clean_trajs is None:
+        clean_trajs = _load_stage_shards(store, "clean", table_to_canonical)
+    verified_trajs, stats = verify_corpus(
+        clean_trajs,
+        config.verification,
+        store,
+        verifier=verifier,
+        escalation_judge=escalation_judge,
+        shard_max_rows=config.storage.shard_max_rows,
+    )
+    store.write_json(marker, stats)
+    return verified_trajs, {"status": "executed", "stats": stats}
+
+
+def _run_tokenize_stage(
+    config: PipelineConfig,
+    store: ShardStore,
+    clean_trajs: list[CanonicalTrajectory] | None,
+    verified_trajs: list[CanonicalTrajectory] | None,
+    tokenizer: TokenizerAdapter | None,
+    *,
+    force: bool,
+) -> tuple[list[TokenizedTrajectory] | None, dict[str, Any], TokenizerAdapter | None]:
+    marker = "tokenized/_SUCCESS.json"
+    if store.exists(marker) and not force:
+        return None, {"status": "skipped", "stats": store.read_json(marker)}, tokenizer
+
+    if config.verification.enabled:
+        source_trajs = (
+            verified_trajs
+            if verified_trajs is not None
+            else _load_stage_shards(store, "verify/accepted", table_to_canonical)
+        )
+    else:
+        source_trajs = (
+            clean_trajs
+            if clean_trajs is not None
+            else _load_stage_shards(store, "clean", table_to_canonical)
+        )
+
+    if tokenizer is None:
+        tokenizer = HFTokenizerAdapter(config.tokenization.model_id)
+    tok_trajs, stats = tokenize_corpus(
+        source_trajs,
+        tokenizer,
+        config.tokenization,
+        length_buckets=config.packing.length_buckets,
+    )
+    stats["pad_token_id"] = tokenizer.pad_token_id
+    stats["num_shards"] = write_sharded_tables(
+        store, "tokenized", tok_trajs, tokenized_to_table, config.storage.shard_max_rows
+    )
+    store.write_json(marker, stats)
+    return tok_trajs, {"status": "executed", "stats": stats}, tokenizer
+
+
+def _run_pack_stage(
+    config: PipelineConfig,
+    store: ShardStore,
+    tok_trajs: list[TokenizedTrajectory] | None,
+    tok_stats_cached: dict[str, Any] | None,
+    tokenizer: TokenizerAdapter | None,
+    *,
+    force: bool,
+) -> dict[str, Any]:
+    marker = "packed/_SUCCESS.json"
+    if store.exists(marker) and not force:
+        return {"status": "skipped", "stats": store.read_json(marker)}
+
+    if tok_trajs is None:
+        tok_trajs = _load_stage_shards(store, "tokenized", table_to_tokenized)
+    if tok_stats_cached is None and store.exists("tokenized/_SUCCESS.json"):
+        tok_stats_cached = store.read_json("tokenized/_SUCCESS.json")
+
+    pad_token_id = (
+        tokenizer.pad_token_id
+        if tokenizer is not None
+        else int((tok_stats_cached or {}).get("pad_token_id", 0))
+    )
+    train_trajs, val_trajs = split_train_val(
+        tok_trajs, val_fraction=config.packing.val_fraction, seed=config.packing.seed
+    )
+    train_packs, train_metrics = pack_cross_bucket_bfd(
+        train_trajs,
+        split="train",
+        length_buckets=config.packing.length_buckets,
+        active_cap_ratio=config.packing.active_cap_ratio,
+        active_cap_align=config.packing.active_cap_align,
+        pad_token_id=pad_token_id,
+        curriculum=config.packing.curriculum,
+    )
+    val_packs, val_metrics = pack_cross_bucket_bfd(
+        val_trajs,
+        split="val",
+        length_buckets=config.packing.length_buckets,
+        active_cap_ratio=config.packing.active_cap_ratio,
+        active_cap_align=config.packing.active_cap_align,
+        pad_token_id=pad_token_id,
+        curriculum=config.packing.curriculum,
+    )
+    shard_max_rows = config.storage.shard_max_rows
+    stats = {
+        "train_input_docs": len(train_trajs),
+        "val_input_docs": len(val_trajs),
+        "train_shards": write_sharded_tables(store, "packed/train", train_packs, packed_to_table, shard_max_rows),
+        "val_shards": write_sharded_tables(store, "packed/val", val_packs, packed_to_table, shard_max_rows),
+        "train": train_metrics,
+        "val": val_metrics,
+    }
+    store.write_json(marker, stats)
+    return {"status": "executed", "stats": stats}
 
 
 def run_pipeline(
@@ -92,9 +236,6 @@ def run_pipeline(
         if store is not None
         else build_shard_store(config.storage, output_dir_override=output_dir)
     )
-    shard_max_rows = config.storage.shard_max_rows
-    shard_max_bytes = config.storage.shard_max_bytes
-
     selected = list(stages) if stages is not None else list(ALL_STAGES)
     unknown = [s for s in selected if s not in ALL_STAGES]
     if unknown:
@@ -113,8 +254,8 @@ def run_pipeline(
             active_store,
             force=force,
             max_samples_override=max_samples_override,
-            shard_max_rows=shard_max_rows,
-            shard_max_bytes=shard_max_bytes,
+            shard_max_rows=config.storage.shard_max_rows,
+            shard_max_bytes=config.storage.shard_max_bytes,
         )
         all_cached = all(s.get("cached", False) for s in ingest_stats["sources"].values())
         manifest_stages["ingest"] = {
@@ -123,146 +264,33 @@ def run_pipeline(
         }
 
     if "clean" in selected:
-        clean_success = "clean/_SUCCESS.json"
-        if active_store.exists(clean_success) and not force:
-            clean_stats = active_store.read_json(clean_success)
-            manifest_stages["clean"] = {"status": "skipped", "stats": clean_stats}
-        else:
-            if raw_trajs is None:
-                raw_trajs = _load_raw_trajectories(config, active_store)
-            cache_dir = (
-                Path(output_dir) / "cache"
-                if output_dir is not None and not str(output_dir).startswith("gs://")
-                else Path(".cache/decontam")
-            )
-            bench_index = (
-                load_benchmark_reference(
-                    config.decontamination,
-                    cache_dir=cache_dir,
-                    ngram_size=config.cleaning.decontam_ngram_size,
-                )
-                if config.decontamination
-                else None
-            )
-            clean_trajs, clean_stats = clean_corpus(raw_trajs, config.cleaning, bench_index)
-            num_shards = _write_sharded_table_items(
-                active_store, "clean", clean_trajs, canonical_to_table, shard_max_rows
-            )
-            clean_stats["num_shards"] = num_shards
-            active_store.write_json(clean_success, clean_stats)
-            manifest_stages["clean"] = {"status": "executed", "stats": clean_stats}
+        clean_trajs, manifest_stages["clean"] = _run_clean_stage(
+            config, active_store, raw_trajs, force=force
+        )
+        raw_trajs = None
 
     if "verify" in selected:
-        verify_success = "verify/accepted/_SUCCESS.json"
-        if not config.verification.enabled:
-            manifest_stages["verify"] = {"status": "disabled", "stats": {"enabled": False}}
-        elif active_store.exists(verify_success) and not force:
-            verify_stats = active_store.read_json(verify_success)
-            manifest_stages["verify"] = {"status": "skipped", "stats": verify_stats}
-        else:
-            if clean_trajs is None:
-                clean_trajs = _load_canonical_shards(active_store, "clean")
-            verified_trajs, verify_stats = verify_corpus(
-                clean_trajs,
-                config.verification,
-                active_store,
-                verifier=verifier,
-                escalation_judge=escalation_judge,
-                shard_max_rows=shard_max_rows,
-            )
-            active_store.write_json(verify_success, verify_stats)
-            manifest_stages["verify"] = {"status": "executed", "stats": verify_stats}
+        verified_trajs, manifest_stages["verify"] = _run_verify_stage(
+            config,
+            active_store,
+            clean_trajs,
+            force=force,
+            verifier=verifier,
+            escalation_judge=escalation_judge,
+        )
 
     if "tokenize" in selected:
-        tok_success = "tokenized/_SUCCESS.json"
-        if active_store.exists(tok_success) and not force:
-            tok_stats_cached = active_store.read_json(tok_success)
-            manifest_stages["tokenize"] = {"status": "skipped", "stats": tok_stats_cached}
-        else:
-            source_trajs: list[CanonicalTrajectory]
-            if config.verification.enabled:
-                if verified_trajs is None:
-                    verified_trajs = _load_canonical_shards(active_store, "verify/accepted")
-                source_trajs = verified_trajs
-            else:
-                if clean_trajs is None:
-                    clean_trajs = _load_canonical_shards(active_store, "clean")
-                source_trajs = clean_trajs
-
-            if tokenizer is None:
-                tokenizer = HFTokenizerAdapter(config.tokenization.model_id)
-            tok_trajs, tok_stats = tokenize_corpus(
-                source_trajs,
-                tokenizer,
-                config.tokenization,
-                length_buckets=config.packing.length_buckets,
-            )
-            tok_stats["pad_token_id"] = tokenizer.pad_token_id
-            num_shards = _write_sharded_table_items(
-                active_store, "tokenized", tok_trajs, tokenized_to_table, shard_max_rows
-            )
-            tok_stats["num_shards"] = num_shards
-            tok_stats_cached = tok_stats
-            active_store.write_json(tok_success, tok_stats)
-            manifest_stages["tokenize"] = {"status": "executed", "stats": tok_stats}
+        tok_trajs, manifest_stages["tokenize"], tokenizer = _run_tokenize_stage(
+            config, active_store, clean_trajs, verified_trajs, tokenizer, force=force
+        )
+        tok_stats_cached = manifest_stages["tokenize"]["stats"]
+        clean_trajs = None
+        verified_trajs = None
 
     if "pack" in selected:
-        pack_success = "packed/_SUCCESS.json"
-        if active_store.exists(pack_success) and not force:
-            pack_stats = active_store.read_json(pack_success)
-            manifest_stages["pack"] = {"status": "skipped", "stats": pack_stats}
-        else:
-            if tok_trajs is None:
-                tok_trajs = _load_tokenized_shards(active_store, "tokenized")
-            if tok_stats_cached is None and active_store.exists("tokenized/_SUCCESS.json"):
-                tok_stats_cached = active_store.read_json("tokenized/_SUCCESS.json")
-
-            pad_token_id = (
-                tokenizer.pad_token_id
-                if tokenizer is not None
-                else int((tok_stats_cached or {}).get("pad_token_id", 0))
-            )
-
-            train_trajs, val_trajs = split_train_val(
-                tok_trajs,
-                val_fraction=config.packing.val_fraction,
-                seed=config.packing.seed,
-            )
-            train_packs, train_metrics = pack_cross_bucket_bfd(
-                train_trajs,
-                split="train",
-                length_buckets=config.packing.length_buckets,
-                active_cap_ratio=config.packing.active_cap_ratio,
-                active_cap_align=config.packing.active_cap_align,
-                pad_token_id=pad_token_id,
-                curriculum=config.packing.curriculum,
-            )
-            val_packs, val_metrics = pack_cross_bucket_bfd(
-                val_trajs,
-                split="val",
-                length_buckets=config.packing.length_buckets,
-                active_cap_ratio=config.packing.active_cap_ratio,
-                active_cap_align=config.packing.active_cap_align,
-                pad_token_id=pad_token_id,
-                curriculum=config.packing.curriculum,
-            )
-
-            train_shards = _write_sharded_table_items(
-                active_store, "packed/train", train_packs, packed_to_table, shard_max_rows
-            )
-            val_shards = _write_sharded_table_items(
-                active_store, "packed/val", val_packs, packed_to_table, shard_max_rows
-            )
-            pack_stats = {
-                "train_input_docs": len(train_trajs),
-                "val_input_docs": len(val_trajs),
-                "train_shards": train_shards,
-                "val_shards": val_shards,
-                "train": train_metrics,
-                "val": val_metrics,
-            }
-            active_store.write_json(pack_success, pack_stats)
-            manifest_stages["pack"] = {"status": "executed", "stats": pack_stats}
+        manifest_stages["pack"] = _run_pack_stage(
+            config, active_store, tok_trajs, tok_stats_cached, tokenizer, force=force
+        )
 
     manifest: dict[str, Any] = {
         "model_id": config.model_id,
